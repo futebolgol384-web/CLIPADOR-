@@ -51,6 +51,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -95,6 +96,7 @@ fun CaptionEditorSection(
     onStyleChange: (CaptionStyle) -> Unit,
     onCaptionsChange: (List<CaptionSegment>) -> Unit,
     onDetectSpeechSlots: () -> Unit,
+    onTranscribeAudio: (languageTag: String, onProgress: (String) -> Unit) -> Unit,
     onAutoSyncScript: (String) -> Unit,
     onDictatedText: (String) -> Unit,
     onGenerateAiOrSample: () -> Unit,
@@ -105,9 +107,18 @@ fun CaptionEditorSection(
     var scriptInput by remember { mutableStateOf("") }
     var isListening by remember { mutableStateOf(false) }
     var targetSlotIdForMic by remember { mutableStateOf<String?>(null) }
+    var pendingAutoTranscribe by remember { mutableStateOf(false) }
+    var selectedLanguageTag by remember { mutableStateOf("pt-BR") }
+    var transcribeProgress by remember { mutableStateOf<String?>(null) }
     var micStatusMessage by remember { mutableStateOf<String?>(null) }
 
     var activeRecognizer by remember { mutableStateOf<SpeechRecognizer?>(null) }
+
+    LaunchedEffect(isBusy) {
+        if (!isBusy) {
+            transcribeProgress = null
+        }
+    }
 
     DisposableEffect(Unit) {
         onDispose {
@@ -165,7 +176,7 @@ fun CaptionEditorSection(
         })
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale("pt", "BR").toLanguageTag())
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, selectedLanguageTag)
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
         }
         recognizer.startListening(intent)
@@ -174,7 +185,12 @@ fun CaptionEditorSection(
     val micPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
-        if (granted) {
+        if (pendingAutoTranscribe) {
+            pendingAutoTranscribe = false
+            onTranscribeAudio(selectedLanguageTag) { prog ->
+                transcribeProgress = prog
+            }
+        } else if (granted) {
             startSpeechDictation()
         } else {
             micStatusMessage = "Permissão de microfone negada. Use 'Colar Texto / .SRT' ou digite abaixo."
@@ -381,7 +397,61 @@ fun CaptionEditorSection(
             }
 
             // Generation & Editing tools
-            Text("Gerar / Importar Legendas", style = MaterialTheme.typography.labelMedium, color = VnixEmerald)
+            Text("Gerar / Transcrever Legendas", style = MaterialTheme.typography.labelMedium, color = VnixEmerald)
+
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("Idioma:", style = MaterialTheme.typography.bodySmall)
+                listOf(
+                    "pt-BR" to "Português",
+                    "en-US" to "Inglês",
+                    "es-ES" to "Espanhol"
+                ).forEach { (tag, label) ->
+                    FilterChip(
+                        selected = selectedLanguageTag == tag,
+                        onClick = { selectedLanguageTag = tag },
+                        label = { Text(label) }
+                    )
+                }
+            }
+
+            Button(
+                onClick = {
+                    val hasMic = ContextCompat.checkSelfPermission(
+                        context,
+                        Manifest.permission.RECORD_AUDIO
+                    ) == PackageManager.PERMISSION_GRANTED
+                    if (hasMic) {
+                        onTranscribeAudio(selectedLanguageTag) { prog ->
+                            transcribeProgress = prog
+                        }
+                    } else {
+                        pendingAutoTranscribe = true
+                        micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                    }
+                },
+                enabled = !isBusy,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = VnixEmerald,
+                    contentColor = Color(0xFF03140E)
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("transcribe_clip_audio_button")
+            ) {
+                Icon(Icons.Filled.GraphicEq, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    if (isBusy && !transcribeProgress.isNullOrBlank()) {
+                        transcribeProgress ?: "Transcrevendo áudio..."
+                    } else {
+                        "Transcrever Áudio do Clipe (Auto)"
+                    }
+                )
+            }
+
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
@@ -392,6 +462,7 @@ fun CaptionEditorSection(
                             runCatching { activeRecognizer?.stopListening() }
                             isListening = false
                         } else {
+                            pendingAutoTranscribe = false
                             targetSlotIdForMic = null
                             val hasMic = ContextCompat.checkSelfPermission(
                                 context,
@@ -425,7 +496,7 @@ fun CaptionEditorSection(
                 ) {
                     Icon(Icons.Filled.GraphicEq, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text("Detectar Falas (Áudio)")
+                    Text("Só Tempos (Vazio)")
                 }
 
                 OutlinedButton(
@@ -446,7 +517,7 @@ fun CaptionEditorSection(
                 ) {
                     Icon(Icons.Filled.AutoAwesome, contentDescription = null, tint = VnixAmber, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text("IA / Exemplo")
+                    Text("Testar Estilo")
                 }
             }
 
@@ -603,6 +674,7 @@ fun CaptionEditorSection(
                             }
                             onCaptionsChange(updated)
                         },
+                        placeholder = { Text("Fala #${idx + 1} — toque para digitar ou use o mic") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )

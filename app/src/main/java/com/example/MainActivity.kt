@@ -313,6 +313,9 @@ fun VnixStudioApp(viewModel: VnixViewModel) {
                                     onDetectSpeechSlots = { vidId, s, e, cb ->
                                         viewModel.detectCaptionSpeechSlots(vidId, s, e, cb)
                                     },
+                                    onTranscribeAudio = { vidId, s, e, maxW, lang, onProg, cb ->
+                                        viewModel.transcribeClipCaptions(vidId, s, e, maxW, lang, onProg, cb)
+                                    },
                                     onAutoSyncScript = { vidId, s, e, txt, maxW, cb ->
                                         viewModel.autoSyncCaptionScript(vidId, s, e, txt, maxW, cb)
                                     },

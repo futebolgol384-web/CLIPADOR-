@@ -280,4 +280,26 @@ class VnixEngineUnitTest {
         val decoded = json.decodeFromString<CaptionStyle>(encoded)
         assertEquals(style, decoded)
     }
+
+    @Test
+    fun captionTools_emptySlotsNeverRenderAndAsrPhraseRangesMergeSplit() {
+        val slots = CaptionTools.buildSpeechSlots(
+            speechWindows = listOf(0.5f to 2.0f, 3.0f to 5.0f),
+            clipDurationSec = 6.0f
+        )
+        assertEquals(2, slots.size)
+        assertTrue(slots.all { it.text.isEmpty() })
+        val enabledStyle = CaptionPreset.VIRAL_NEON.style.copy(enabled = true)
+        assertEquals(null, CaptionRenderer.resolveActiveState(slots, 1.0f, enabledStyle))
+
+        val ranges = CaptionTools.buildAsrPhraseRanges(
+            rawWindows = listOf(0.2f to 1.5f, 1.8f to 3.4f, 5.0f to 19.0f),
+            clipDur = 20.0f
+        )
+        assertTrue(ranges.size >= 4)
+        // First two close windows merged (~0.05..3.55)
+        assertTrue(ranges.first().second - ranges.first().first <= 6.5f)
+        // Every chunk is bounded <= 6.55s
+        assertTrue(ranges.all { (s, e) -> e - s <= 6.55f && s >= 0f && e <= 20.0f })
+    }
 }

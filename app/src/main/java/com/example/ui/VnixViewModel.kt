@@ -14,9 +14,11 @@ import com.example.data.SettingsRepository
 import com.example.data.VideoEntity
 import com.example.data.VnixDatabase
 import com.example.data.VnixRepository
+import com.example.engine.AudioTranscriber
 import com.example.engine.CaptionAiGenerator
 import com.example.engine.CaptionAiResult
 import com.example.engine.CaptionTools
+import com.example.engine.ClipTranscriptionResult
 import com.example.engine.MotionTracker
 import com.example.engine.PlaceholderCaptionAiGenerator
 import com.example.engine.SignalAnalyzer
@@ -371,11 +373,48 @@ class VnixViewModel(application: Application) : AndroidViewModel(application) {
                 val slots = CaptionTools.buildSpeechSlots(windows, clipDur)
                 onResult(slots)
                 emitToast(
-                    if (windows.isNotEmpty()) "${slots.size} falas detectadas no áudio!"
+                    if (windows.isNotEmpty()) "${slots.size} tempos de fala marcados (toque para editar ou ditar)."
                     else "Criados ${slots.size} tempos automáticos para você editar."
                 )
             } catch (t: Throwable) {
                 emitToast("Erro ao detectar falas: ${t.message}", isError = true)
+            } finally {
+                isTrackingFlow.value = false
+            }
+        }
+    }
+
+    fun transcribeClipCaptions(
+        videoId: String,
+        startSec: Float,
+        endSec: Float,
+        maxWordsPerChunk: Int,
+        languageTag: String,
+        onProgress: (String) -> Unit,
+        onResult: (ClipTranscriptionResult) -> Unit
+    ) {
+        val video = uiState.value.videos.firstOrNull { it.id == videoId } ?: return
+        viewModelScope.launch {
+            isTrackingFlow.value = true
+            try {
+                val res = AudioTranscriber.transcribeClipAudio(
+                    context = getApplication(),
+                    uri = Uri.parse(video.uriString),
+                    clipStartSec = startSec,
+                    clipEndSec = endSec,
+                    silenceDb = uiState.value.settings.silenceDb,
+                    maxWordsPerChunk = maxWordsPerChunk,
+                    languageTag = languageTag,
+                    onProgress = onProgress
+                )
+                onResult(res)
+                emitToast(
+                    message = res.statusMessage,
+                    isError = false
+                )
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+                emitToast("Erro ao transcrever áudio: ${t.message}", isError = true)
             } finally {
                 isTrackingFlow.value = false
             }

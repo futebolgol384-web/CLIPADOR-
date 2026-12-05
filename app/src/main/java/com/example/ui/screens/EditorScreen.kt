@@ -101,6 +101,7 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import com.example.engine.CaptionAiResult
+import com.example.engine.ClipTranscriptionResult
 import com.example.engine.MotionTracker
 import com.example.media.CaptionRenderer
 import com.example.media.MediaProbe
@@ -136,6 +137,7 @@ fun EditorScreen(
     onSelectClip: (String?) -> Unit,
     onRecalculateTrack: (videoId: String, startSec: Float, endSec: Float) -> Unit,
     onDetectSpeechSlots: (videoId: String, startSec: Float, endSec: Float, onResult: (List<CaptionSegment>) -> Unit) -> Unit,
+    onTranscribeAudio: (videoId: String, startSec: Float, endSec: Float, maxWords: Int, languageTag: String, onProgress: (String) -> Unit, onResult: (ClipTranscriptionResult) -> Unit) -> Unit,
     onAutoSyncScript: (videoId: String, startSec: Float, endSec: Float, rawText: String, maxWords: Int, onResult: (List<CaptionSegment>) -> Unit) -> Unit,
     onGenerateAiOrSampleCaptions: (clipDurationSec: Float, onResult: (CaptionAiResult) -> Unit) -> Unit,
     onSaveClip: (
@@ -1280,8 +1282,24 @@ fun EditorScreen(
                                 onStyleChange = { captionStyle = it },
                                 onCaptionsChange = { captions = it },
                                 onDetectSpeechSlots = {
+                                    aiCaptionNotice = null
                                     onDetectSpeechSlots(activeVideo.id, startSec, endSec) { slots ->
                                         captions = slots
+                                        captionStyle = captionStyle.copy(enabled = true)
+                                    }
+                                },
+                                onTranscribeAudio = { languageTag, onProgress ->
+                                    aiCaptionNotice = null
+                                    onTranscribeAudio(
+                                        activeVideo.id,
+                                        startSec,
+                                        endSec,
+                                        captionStyle.maxWordsPerChunk,
+                                        languageTag,
+                                        onProgress
+                                    ) { res ->
+                                        captions = res.segments
+                                        aiCaptionNotice = if (res.usedPlaceholderSlots) res.statusMessage else null
                                         captionStyle = captionStyle.copy(enabled = true)
                                     }
                                 },

@@ -167,6 +167,7 @@ object CaptionTools {
 
     /**
      * Builds editable timed caption slots from locally detected speech bursts in the clip's audio.
+     * Text starts blank so unedited slots never render placeholder labels onto the video preview/export.
      */
     fun buildSpeechSlots(
         speechWindows: List<Pair<Float, Float>>,
@@ -178,17 +179,29 @@ object CaptionTools {
             val step = safeDur / count
             (0 until count).map { i -> (i * step) to ((i + 1) * step) }
         }
-        return windows.mapIndexed { idx, (s, e) ->
+        return windows.map { (s, e) ->
             val cs = s.coerceIn(0f, (safeDur - 0.3f).coerceAtLeast(0f))
             val ce = e.coerceIn(cs + 0.3f, safeDur)
             CaptionSegment(
                 id = "slot_${UUID.randomUUID().toString().take(8)}",
                 startSec = cs,
                 endSec = ce,
-                text = "Fala #${idx + 1} (toque para editar)"
+                text = ""
             )
         }
     }
+
+    data class SpeechWindowPcm(
+        val startSec: Float,
+        val endSec: Float,
+        val pcm16kMonoLe: ByteArray
+    )
+
+    data class ExtractedClipAudio(
+        val clipDurationSec: Float,
+        val speechWindows: List<Pair<Float, Float>>,
+        val phrasePcmWindows: List<SpeechWindowPcm>
+    )
 
     /**
      * Scans only the clip's [clipStartSec..clipEndSec] audio range locally using MediaExtractor + MediaCodec
@@ -201,14 +214,39 @@ object CaptionTools {
         clipEndSec: Float,
         silenceDb: Int = -34
     ): List<Pair<Float, Float>> = withContext(Dispatchers.IO) {
-        if (MediaProbe.isAdaptiveStreamUrl(uri.toString())) {
-            return@withContext emptyList()
-        }
+        extractSpeechWindowsAndPcm(
+            context = context,
+            uri = uri,
+            clipStartSec = clipStartSec,
+            clipEndSec = clipEndSec,
+            silenceDb = silenceDb,
+            capturePcm = false
+        ).speechWindows
+    }
+
+    /**
+     * Single-pass MediaExtractor + MediaCodec decoder over [clipStartSec..clipEndSec] that computes
+     * speech activity windows and optionally resamples audio to 16 kHz mono PCM-16LE for on-device ASR.
+     */
+    suspend fun extractSpeechWindowsAndPcm(
+        context: Context,
+        uri: Uri,
+        clipStartSec: Float,
+        clipEndSec: Float,
+        silenceDb: Int = -34,
+        capturePcm: Boolean = true
+    ): ExtractedClipAudio = withContext(Dispatchers.IO) {
         val clipDur = (clipEndSec - clipStartSec).coerceAtLeast(0.5f)
+        if (MediaProbe.isAdaptiveStreamUrl(uri.toString())) {
+            return@withContext ExtractedClipAudio(clipDur, emptyList(), emptyList())
+        }
+
         val binDurationSec = 0.25f
         val numBins = ceil((clipDur / binDurationSec).toDouble()).toInt().coerceIn(2, 600)
         val binSumSq = DoubleArray(numBins)
         val binCounts = LongArray(numBins)
+        val pcmOut = if (capturePcm) java.io.ByteArrayOutputStream(32000 * clipDur.toInt().coerceIn(1, 90)) else null
+        val maxPcmBytes = 32000 * 90 // Cap at ~90s of 16kHz mono 16-bit PCM
 
         val extractor = MediaExtractor()
         var codec: MediaCodec? = null
@@ -225,15 +263,18 @@ object CaptionTools {
                     break
                 }
             }
-            if (audioIdx < 0 || audioFormat == null) return@withContext emptyList()
+            if (audioIdx < 0 || audioFormat == null) {
+                return@withContext ExtractedClipAudio(clipDur, emptyList(), emptyList())
+            }
 
             extractor.selectTrack(audioIdx)
-            val mime = audioFormat.getString(MediaFormat.KEY_MIME) ?: return@withContext emptyList()
+            val mime = audioFormat.getString(MediaFormat.KEY_MIME)
+                ?: return@withContext ExtractedClipAudio(clipDur, emptyList(), emptyList())
             val sampleRate = if (audioFormat.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
-                audioFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                audioFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE).coerceAtLeast(8000)
             } else 44100
             val channelCount = if (audioFormat.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
-                audioFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                audioFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceAtLeast(1)
             } else 2
 
             codec = MediaCodec.createDecoderByType(mime)
@@ -245,8 +286,10 @@ object CaptionTools {
             extractor.seekTo(startUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
 
             val bufferInfo = MediaCodec.BufferInfo()
-            val frameStride = 6
-            val invSampleRate = 1f / max(8000, sampleRate)
+            val invSampleRate = 1f / sampleRate
+            val stepRatio = 16000.0 / sampleRate.toDouble()
+            var resamplePhase = 0.0
+            var prevMono = 0f
             var sawInputEos = false
             var sawOutputEos = false
 
@@ -275,9 +318,10 @@ object CaptionTools {
                         outBuf.position(bufferInfo.offset)
                         outBuf.limit(bufferInfo.offset + bufferInfo.size)
                         val shortBuf = outBuf.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
-                        val ch = max(1, channelCount)
+                        val ch = channelCount
                         val totalFrames = shortBuf.remaining() / ch
                         val ptsRelSec = (bufferInfo.presentationTimeUs - startUs) / 1_000_000f
+                        val frameStride = if (capturePcm) 1 else 6
                         var f = 0
                         while (f < totalFrames) {
                             var mono = 0f
@@ -288,10 +332,24 @@ object CaptionTools {
                             mono /= ch
                             val tRel = ptsRelSec + f * invSampleRate
                             if (tRel in 0f..clipDur) {
-                                val bin = (tRel / binDurationSec).toInt().coerceIn(0, numBins - 1)
-                                binSumSq[bin] += (mono * mono).toDouble()
-                                binCounts[bin]++
+                                if (!capturePcm || (f % 4 == 0)) {
+                                    val bin = (tRel / binDurationSec).toInt().coerceIn(0, numBins - 1)
+                                    binSumSq[bin] += (mono * mono).toDouble()
+                                    binCounts[bin]++
+                                }
+                                if (pcmOut != null && pcmOut.size() < maxPcmBytes) {
+                                    resamplePhase += stepRatio
+                                    while (resamplePhase >= 1.0 && pcmOut.size() < maxPcmBytes) {
+                                        resamplePhase -= 1.0
+                                        val frac = (1.0 - resamplePhase).toFloat().coerceIn(0f, 1f)
+                                        val interp = prevMono + (mono - prevMono) * frac
+                                        val pcmSample = (interp.coerceIn(-1f, 1f) * 32767f).toInt().coerceIn(-32768, 32767)
+                                        pcmOut.write(pcmSample and 0xFF)
+                                        pcmOut.write((pcmSample ushr 8) and 0xFF)
+                                    }
+                                }
                             }
+                            prevMono = mono
                             f += frameStride
                         }
                     }
@@ -304,7 +362,7 @@ object CaptionTools {
                 }
             }
         } catch (_: Throwable) {
-            return@withContext emptyList()
+            return@withContext ExtractedClipAudio(clipDur, emptyList(), emptyList())
         } finally {
             runCatching { codec?.stop() }
             runCatching { codec?.release() }
@@ -340,13 +398,11 @@ object CaptionTools {
                 }
             }
         }
-        if (segStart != null) {
-            if (clipDur - segStart >= 0.35f) {
-                windows.add(segStart to clipDur)
-            }
+        if (segStart != null && clipDur - segStart >= 0.35f) {
+            windows.add(segStart to clipDur)
         }
 
-        // Split overly long windows (> 3.2s) into punchy ~2.5s caption phrases
+        // Short caption display windows (<= 3.2s)
         val splitWindows = mutableListOf<Pair<Float, Float>>()
         for ((s, e) in windows) {
             val len = e - s
@@ -360,6 +416,68 @@ object CaptionTools {
                 }
             }
         }
-        splitWindows
+
+        val phrasePcm = mutableListOf<SpeechWindowPcm>()
+        if (pcmOut != null) {
+            val fullPcm = pcmOut.toByteArray()
+            if (fullPcm.size >= 3200) {
+                val phraseRanges = buildAsrPhraseRanges(windows, clipDur)
+                for ((ps, pe) in phraseRanges) {
+                    val startByte = ((ps * 16000f).toInt() * 2).coerceIn(0, fullPcm.size).let { it and 0x7FFFFFFE }
+                    val endByte = ((pe * 16000f).toInt() * 2).coerceIn(startByte, fullPcm.size).let { it and 0x7FFFFFFE }
+                    if (endByte - startByte >= 3200) {
+                        phrasePcm.add(
+                            SpeechWindowPcm(
+                                startSec = ps,
+                                endSec = pe,
+                                pcm16kMonoLe = fullPcm.copyOfRange(startByte, endByte)
+                            )
+                        )
+                    }
+                }
+            }
+        }
+
+        ExtractedClipAudio(
+            clipDurationSec = clipDur,
+            speechWindows = splitWindows,
+            phrasePcmWindows = phrasePcm
+        )
+    }
+
+    /**
+     * Merges nearby speech windows into 1.5s–6.5s chunks so SpeechRecognizer receives full natural phrases.
+     */
+    internal fun buildAsrPhraseRanges(
+        rawWindows: List<Pair<Float, Float>>,
+        clipDur: Float
+    ): List<Pair<Float, Float>> {
+        val base = rawWindows.ifEmpty {
+            listOf(0f to clipDur)
+        }
+        val merged = mutableListOf<Pair<Float, Float>>()
+        for ((ws, we) in base) {
+            val s = (ws - 0.15f).coerceAtLeast(0f)
+            val e = (we + 0.15f).coerceAtMost(clipDur)
+            if (merged.isNotEmpty() && s - merged.last().second <= 0.45f && (e - merged.last().first) <= 6.5f) {
+                merged[merged.lastIndex] = merged.last().first to e
+            } else {
+                merged.add(s to e)
+            }
+        }
+        val finalRanges = mutableListOf<Pair<Float, Float>>()
+        for ((s, e) in merged) {
+            val len = e - s
+            if (len <= 6.5f) {
+                finalRanges.add(s to e)
+            } else {
+                val parts = ceil((len / 5.5f).toDouble()).toInt().coerceAtLeast(2)
+                val step = len / parts
+                for (i in 0 until parts) {
+                    finalRanges.add((s + i * step) to (s + (i + 1) * step))
+                }
+            }
+        }
+        return finalRanges
     }
 }
