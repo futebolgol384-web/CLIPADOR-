@@ -92,7 +92,8 @@ fun VnixTopBar(
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.weight(1f)
                 ) {
                     Box(
                         modifier = Modifier
@@ -108,7 +109,7 @@ fun VnixTopBar(
                             color = Color.White
                         )
                     }
-                    Column {
+                    Column(modifier = Modifier.weight(1f)) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -116,7 +117,9 @@ fun VnixTopBar(
                             Text(
                                 text = "VNIX CLIPADOR",
                                 style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.Bold
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                             Surface(
                                 color = VnixCyan.copy(alpha = 0.16f),
@@ -127,12 +130,14 @@ fun VnixTopBar(
                                     text = "4.0",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = VnixCyan,
+                                    maxLines = 1,
+                                    softWrap = false,
                                     modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
                                 )
                             }
                         }
                         Text(
-                            text = "Motor Local Media3 • Zero Nuvem / Zero Whisper",
+                            text = "Motor Local Media3 • 100% no Celular",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
@@ -140,6 +145,8 @@ fun VnixTopBar(
                         )
                     }
                 }
+
+                Spacer(Modifier.width(8.dp))
 
                 Surface(
                     shape = CircleShape,
@@ -163,7 +170,9 @@ fun VnixTopBar(
                         )
                         Text(
                             text = if (activeJob != null) "${activeJob.progress}%" else "Pronto",
-                            style = MaterialTheme.typography.labelMedium
+                            style = MaterialTheme.typography.labelMedium,
+                            maxLines = 1,
+                            softWrap = false
                         )
                     }
                 }

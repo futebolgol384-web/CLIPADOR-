@@ -104,6 +104,7 @@ fun CaptionEditorSection(
     var showScriptBox by remember { mutableStateOf(false) }
     var scriptInput by remember { mutableStateOf("") }
     var isListening by remember { mutableStateOf(false) }
+    var targetSlotIdForMic by remember { mutableStateOf<String?>(null) }
     var micStatusMessage by remember { mutableStateOf<String?>(null) }
 
     var activeRecognizer by remember { mutableStateOf<SpeechRecognizer?>(null) }
@@ -142,9 +143,19 @@ fun CaptionEditorSection(
                 isListening = false
                 val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                 val text = matches?.firstOrNull()?.trim().orEmpty()
+                val slotId = targetSlotIdForMic
+                targetSlotIdForMic = null
                 if (text.isNotEmpty()) {
                     micStatusMessage = "Ditado capturado: \"$text\""
-                    onDictatedText(text)
+                    if (slotId != null) {
+                        onCaptionsChange(
+                            captions.map { seg ->
+                                if (seg.id == slotId) seg.copy(text = text) else seg
+                            }
+                        )
+                    } else {
+                        onDictatedText(text)
+                    }
                 } else {
                     micStatusMessage = "Nenhuma fala capturada."
                 }
@@ -381,6 +392,7 @@ fun CaptionEditorSection(
                             runCatching { activeRecognizer?.stopListening() }
                             isListening = false
                         } else {
+                            targetSlotIdForMic = null
                             val hasMic = ContextCompat.checkSelfPermission(
                                 context,
                                 Manifest.permission.RECORD_AUDIO
@@ -551,6 +563,23 @@ fun CaptionEditorSection(
                             color = VnixCyan
                         )
                         Row(verticalAlignment = Alignment.CenterVertically) {
+                            IconButton(
+                                onClick = {
+                                    targetSlotIdForMic = seg.id
+                                    val hasMic = ContextCompat.checkSelfPermission(
+                                        context,
+                                        Manifest.permission.RECORD_AUDIO
+                                    ) == PackageManager.PERMISSION_GRANTED
+                                    if (hasMic) {
+                                        startSpeechDictation()
+                                    } else {
+                                        micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                    }
+                                },
+                                modifier = Modifier.size(32.dp)
+                            ) {
+                                Icon(Icons.Filled.Mic, contentDescription = "Ditar nesta frase", tint = VnixCyan, modifier = Modifier.size(18.dp))
+                            }
                             IconButton(
                                 onClick = { onSeekToRelSec(seg.startSec) },
                                 modifier = Modifier.size(32.dp)
