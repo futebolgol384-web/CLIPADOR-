@@ -76,6 +76,7 @@ enum class VideoResolution(
     val width: Int,
     val height: Int
 ) {
+    SD_540("540x960", "540x960 (Celular Fraco • Leve)", 540, 960),
     HD_720("720x1280", "720x1280 (Rápido Android)", 720, 1280),
     FHD_1080("1080x1920", "1080x1920 (Full HD)", 1080, 1920);
 
@@ -87,12 +88,13 @@ enum class VideoResolution(
 enum class EncodeQualityPreset(
     val id: String,
     val label: String,
+    val videoBitrate540: Int,
     val videoBitrate720: Int,
     val videoBitrate1080: Int
 ) {
-    FAST("ultrafast", "Rápido (Arquivo Leve)", 3_200_000, 6_000_000),
-    BALANCED("veryfast", "Equilibrado Android", 4_500_000, 8_500_000),
-    HIGH("high", "Alta Qualidade", 6_500_000, 12_000_000);
+    FAST("ultrafast", "Rápido (Arquivo Leve)", 2_000_000, 3_200_000, 6_000_000),
+    BALANCED("veryfast", "Equilibrado Android", 2_800_000, 4_500_000, 8_500_000),
+    HIGH("high", "Alta Qualidade", 4_000_000, 6_500_000, 12_000_000);
 
     companion object {
         fun fromId(id: String): EncodeQualityPreset = entries.firstOrNull { it.id == id } ?: BALANCED
@@ -105,8 +107,10 @@ data class StudioSettings(
     val silenceDb: Int = -30,
     val minSilenceSec: Float = 0.6f,
     val targetClipDuration: Int = 30,
+    val exactClipDuration: Boolean = true,
     val maxAutoClips: Int = 8,
-    val autoSaveGallery: Boolean = true
+    val autoSaveGallery: Boolean = true,
+    val liteMode: Boolean = false
 )
 
 enum class JobKind {

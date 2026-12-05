@@ -55,6 +55,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.media3.common.MediaItem
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
 import com.example.data.ExportEntity
@@ -395,6 +396,37 @@ fun ExportsAndSettingsScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Modo Celular Fraco (Leve e Liso)", style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                text = "Prévia mais leve, análise econômica, trava em 30fps na exportação e reduz uso de RAM.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = uiState.settings.liteMode,
+                            onCheckedChange = { enabled ->
+                                val next = if (enabled) {
+                                    uiState.settings.copy(
+                                        liteMode = true,
+                                        encodePreset = EncodeQualityPreset.FAST,
+                                        defaultResolution = VideoResolution.SD_540
+                                    )
+                                } else {
+                                    uiState.settings.copy(liteMode = false)
+                                }
+                                onUpdateSettings(next)
+                            },
+                            modifier = Modifier.testTag("settings_lite_mode_switch")
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
                         Text("Sempre salvar exportações na Galeria", style = MaterialTheme.typography.bodyMedium)
                         Switch(
                             checked = uiState.settings.autoSaveGallery,
@@ -453,13 +485,18 @@ private fun ExportPreviewDialog(
 ) {
     val context = LocalContext.current
     val player = remember(export.id) {
-        ExoPlayer.Builder(context).build().apply {
-            val file = File(export.filePath)
-            val uri = if (file.exists()) Uri.fromFile(file) else Uri.parse(export.galleryUri ?: "")
-            setMediaItem(MediaItem.fromUri(uri))
-            prepare()
-            playWhenReady = true
-        }
+        val loadControl = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(2500, 10_000, 400, 1000)
+            .build()
+        ExoPlayer.Builder(context)
+            .setLoadControl(loadControl)
+            .build().apply {
+                val file = File(export.filePath)
+                val uri = if (file.exists()) Uri.fromFile(file) else Uri.parse(export.galleryUri ?: "")
+                setMediaItem(MediaItem.fromUri(uri))
+                prepare()
+                playWhenReady = true
+            }
     }
 
     DisposableEffect(player) {

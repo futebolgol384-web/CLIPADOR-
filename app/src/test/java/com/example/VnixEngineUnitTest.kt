@@ -15,6 +15,7 @@ import com.example.model.SilenceInterval
 import com.example.model.SplitLayout
 import com.example.model.SplitLayoutHelper
 import com.example.model.TrackKeyframe
+import com.example.model.VideoResolution
 import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -301,5 +302,58 @@ class VnixEngineUnitTest {
         assertTrue(ranges.first().second - ranges.first().first <= 6.5f)
         // Every chunk is bounded <= 6.55s
         assertTrue(ranges.all { (s, e) -> e - s <= 6.55f && s >= 0f && e <= 20.0f })
+    }
+
+    @Test
+    fun scoreCandidateWindows_exactDurationEnforces30SecondsAnd540pPresetResolves() {
+        val dur = 120f
+        val n = 120
+        val rms = FloatArray(n) { -42f }
+        val peak = FloatArray(n) { -34f }
+        val silence = FloatArray(n) { 0.8f }
+        val motion = FloatArray(n) { 0.1f }
+        val scenes = FloatArray(n) { 0f }
+
+        for (i in 10..42) {
+            rms[i] = -10f
+            peak[i] = -2f
+            silence[i] = 0f
+            motion[i] = 0.85f
+        }
+        for (i in 65..98) {
+            rms[i] = -12f
+            peak[i] = -4f
+            silence[i] = 0f
+            motion[i] = 0.75f
+        }
+
+        val exactClips = SignalAnalyzer.scoreCandidateWindows(
+            durationSec = dur,
+            rmsSec = rms,
+            peakSec = peak,
+            silenceSec = silence,
+            sceneBins = scenes,
+            motionSec = motion,
+            silenceIntervals = listOf(SilenceInterval(0f, 9.2f), SilenceInterval(40.8f, 64.0f)),
+            sceneEvents = listOf(SceneEvent(10.5f, 0.9f), SceneEvent(66.0f, 0.8f)),
+            rmsLow = -42f,
+            rmsSpan = 32f,
+            motHigh = 0.85f,
+            hasAudio = true,
+            targetDur = 30,
+            maxClips = 4,
+            exactDuration = true
+        )
+
+        assertTrue(exactClips.isNotEmpty())
+        exactClips.forEach { clip ->
+            val len = clip.endSec - clip.startSec
+            assertEquals("Expected exact 30.0s clip, got $len", 30.0f, len, 0.05f)
+        }
+
+        val res540 = VideoResolution.fromId("540x960")
+        assertEquals(VideoResolution.SD_540, res540)
+        assertEquals(540, res540.width)
+        assertEquals(960, res540.height)
     }
 }

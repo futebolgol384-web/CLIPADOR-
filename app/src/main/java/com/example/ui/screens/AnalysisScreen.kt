@@ -20,6 +20,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Analytics
 import androidx.compose.material.icons.filled.ContentCut
@@ -42,6 +43,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -55,6 +57,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.data.ClipEntity
@@ -75,7 +78,7 @@ import com.example.ui.theme.VnixPrimary
 fun AnalysisScreen(
     uiState: VnixUiState,
     onSelectVideo: (String) -> Unit,
-    onRunAnalysis: (videoId: String, silenceDb: Int, targetDurationSec: Int, maxClips: Int) -> Unit,
+    onRunAnalysis: (videoId: String, silenceDb: Int, targetDurationSec: Int, maxClips: Int, exactDuration: Boolean) -> Unit,
     onToggleClipSelected: (String, Boolean) -> Unit,
     onSelectAllClips: (String, Boolean) -> Unit,
     onOpenClipInEditor: (String) -> Unit,
@@ -85,6 +88,8 @@ fun AnalysisScreen(
     val activeVideo = uiState.activeVideo
     var silenceDb by remember(uiState.settings.silenceDb) { mutableIntStateOf(uiState.settings.silenceDb) }
     var targetDur by remember(uiState.settings.targetClipDuration) { mutableIntStateOf(uiState.settings.targetClipDuration) }
+    var customDurText by remember(uiState.settings.targetClipDuration) { mutableStateOf(uiState.settings.targetClipDuration.toString()) }
+    var exactDuration by remember(uiState.settings.exactClipDuration) { mutableStateOf(uiState.settings.exactClipDuration) }
     var maxClips by remember(uiState.settings.maxAutoClips) { mutableIntStateOf(uiState.settings.maxAutoClips) }
     var videoMenuExpanded by remember { mutableStateOf(false) }
 
@@ -160,16 +165,91 @@ fun AnalysisScreen(
                         )
                     }
 
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text("Duração Alvo do Clipe", style = MaterialTheme.typography.bodySmall)
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("Duração do Clipe", style = MaterialTheme.typography.bodySmall)
+                            Text("${targetDur}s", style = MaterialTheme.typography.labelMedium, color = VnixCyan)
+                        }
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            listOf(15, 30, 45, 60).forEach { sec ->
+                            listOf(15, 30, 45, 60, 90).forEach { sec ->
                                 FilterChip(
                                     selected = targetDur == sec,
-                                    onClick = { targetDur = sec },
+                                    onClick = {
+                                        targetDur = sec
+                                        customDurText = sec.toString()
+                                    },
                                     label = { Text("${sec}s") }
                                 )
                             }
+                        }
+                        Slider(
+                            value = targetDur.toFloat(),
+                            onValueChange = { v ->
+                                val sec = v.toInt().coerceIn(5, 180)
+                                targetDur = sec
+                                customDurText = sec.toString()
+                            },
+                            valueRange = 5f..180f,
+                            modifier = Modifier.testTag("analysis_target_duration_slider")
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            OutlinedButton(
+                                onClick = {
+                                    targetDur = (targetDur - 1).coerceIn(5, 180)
+                                    customDurText = targetDur.toString()
+                                },
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                            ) { Text("-1s") }
+                            OutlinedTextField(
+                                value = customDurText,
+                                onValueChange = { raw ->
+                                    val digits = raw.filter { it.isDigit() }.take(3)
+                                    customDurText = digits
+                                    digits.toIntOrNull()?.let { parsed ->
+                                        if (parsed in 5..180) targetDur = parsed
+                                    }
+                                },
+                                label = { Text("Segundos (5–180)") },
+                                singleLine = true,
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("analysis_custom_duration_input")
+                            )
+                            OutlinedButton(
+                                onClick = {
+                                    targetDur = (targetDur + 1).coerceIn(5, 180)
+                                    customDurText = targetDur.toString()
+                                },
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                            ) { Text("+1s") }
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Duração Exata (${targetDur}s = ${targetDur}s)", style = MaterialTheme.typography.bodySmall)
+                                Text(
+                                    text = if (exactDuration) "Mantém o tempo exato sem esticar" else "Ajuste livre nas pausas de silêncio",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(
+                                checked = exactDuration,
+                                onCheckedChange = { exactDuration = it },
+                                modifier = Modifier.testTag("analysis_exact_duration_switch")
+                            )
                         }
                     }
 
@@ -191,7 +271,10 @@ fun AnalysisScreen(
                     Button(
                         onClick = {
                             if (activeVideo != null) {
-                                onRunAnalysis(activeVideo.id, silenceDb, targetDur, maxClips)
+                                val resolvedDur = customDurText.toIntOrNull()?.coerceIn(5, 180) ?: targetDur
+                                targetDur = resolvedDur
+                                customDurText = resolvedDur.toString()
+                                onRunAnalysis(activeVideo.id, silenceDb, resolvedDur, maxClips, exactDuration)
                             }
                         },
                         enabled = activeVideo != null,

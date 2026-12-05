@@ -284,8 +284,8 @@ fun VnixStudioApp(viewModel: VnixViewModel) {
                                 AnalysisScreen(
                                     uiState = uiState,
                                     onSelectVideo = { vidId -> viewModel.selectVideo(vidId) },
-                                    onRunAnalysis = { vidId, silenceDb, targetDur, maxClips ->
-                                        viewModel.runSignalAnalysis(vidId, silenceDb, targetDur, maxClips)
+                                    onRunAnalysis = { vidId, silenceDb, targetDur, maxClips, exactDur ->
+                                        viewModel.runSignalAnalysis(vidId, silenceDb, targetDur, maxClips, exactDur)
                                     },
                                     onToggleClipSelected = { clipId, checked ->
                                         viewModel.toggleClipSelected(clipId, checked)

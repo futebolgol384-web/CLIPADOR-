@@ -136,16 +136,21 @@ object MotionTracker {
         uri: Uri,
         startSec: Float,
         endSec: Float,
+        liteMode: Boolean = false,
         onProgress: ((Int) -> Unit)? = null
     ): List<TrackKeyframe> = withContext(Dispatchers.Default) {
         val dur = (endSec - startSec).coerceAtLeast(0.5f)
-        val w = 80
-        val h = 45
+        val w = if (liteMode) 64 else 80
+        val h = if (liteMode) 36 else 45
         val frameSize = w * h
-        // Keep sampling responsive on mobile devices (between 6 and 20 frames per clip)
-        val sampleCount = ceil(dur * 1.5f).toInt().coerceIn(6, 20)
+        // Keep sampling responsive on mobile devices (fewer seeks in liteMode for weak phones)
+        val sampleCount = if (liteMode) {
+            ceil(dur * 0.7f).toInt().coerceIn(5, 12)
+        } else {
+            ceil(dur * 1.5f).toInt().coerceIn(6, 20)
+        }
         val stepSec = dur / sampleCount
-        val useClosestSync = dur > 15f
+        val useClosestSync = liteMode || dur > 15f
 
         val retriever = MediaMetadataRetriever()
         val points = ArrayList<TrackKeyframe>(sampleCount)

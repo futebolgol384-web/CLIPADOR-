@@ -282,7 +282,8 @@ class VnixViewModel(application: Application) : AndroidViewModel(application) {
         videoId: String,
         silenceDb: Int,
         targetDurationSec: Int,
-        maxClips: Int
+        maxClips: Int,
+        exactDuration: Boolean = uiState.value.settings.exactClipDuration
     ) {
         val video = uiState.value.videos.firstOrNull { it.id == videoId } ?: run {
             emitToast("Selecione um vídeo válido primeiro.", isError = true)
@@ -294,6 +295,7 @@ class VnixViewModel(application: Application) : AndroidViewModel(application) {
         }
         enqueueJob(JobKind.ANALYZE, "Análise: ${video.name}") { jobId ->
             val settings = settingsRepository.getSettings()
+            val clampedTarget = targetDurationSec.coerceIn(5, 180)
             val output = SignalAnalyzer.analyzeVideo(
                 context = getApplication(),
                 videoId = video.id,
@@ -302,8 +304,9 @@ class VnixViewModel(application: Application) : AndroidViewModel(application) {
                 hasAudio = video.hasAudio,
                 settings = settings,
                 silenceDb = silenceDb.coerceIn(-55, -12),
-                targetDurationSec = targetDurationSec.coerceIn(10, 120),
+                targetDurationSec = clampedTarget,
                 maxClips = maxClips.coerceIn(1, 20),
+                exactDuration = exactDuration,
                 onProgress = { pct, msg -> updateJob(jobId, progress = pct, message = msg) }
             )
             val updatedVideo = video.copy(
@@ -330,6 +333,7 @@ class VnixViewModel(application: Application) : AndroidViewModel(application) {
             emitToast("Rastreamento automático funciona apenas em arquivos MP4; ajuste no Editor ou use Rosto + jogo.", isError = false)
             return
         }
+        val liteMode = uiState.value.settings.liteMode
         viewModelScope.launch {
             isTrackingFlow.value = true
             try {
@@ -337,7 +341,8 @@ class VnixViewModel(application: Application) : AndroidViewModel(application) {
                     context = getApplication(),
                     uri = Uri.parse(video.uriString),
                     startSec = startSec.coerceIn(0f, video.durationSec),
-                    endSec = endSec.coerceIn(startSec + 0.5f, video.durationSec)
+                    endSec = endSec.coerceIn(startSec + 0.5f, video.durationSec),
+                    liteMode = liteMode
                 )
                 activeTrackFlow.value = track
                 val curClip = uiState.value.activeClip
@@ -704,7 +709,8 @@ class VnixViewModel(application: Application) : AndroidViewModel(application) {
                     context = getApplication(),
                     uri = Uri.parse(video.uriString),
                     startSec = clip.startSec,
-                    endSec = clip.endSec
+                    endSec = clip.endSec,
+                    liteMode = settings.liteMode
                 )
                 repository.saveClip(clip.copy(keyframesJson = repository.encodeKeyframes(track)))
             }
@@ -717,6 +723,7 @@ class VnixViewModel(application: Application) : AndroidViewModel(application) {
                 resolutionOverride = resolutionOverride,
                 qualityPreset = settings.encodePreset,
                 saveToGallery = saveToGallery,
+                liteMode = settings.liteMode,
                 onProgress = { pct, msg -> updateJob(jobId, progress = pct, message = msg) }
             )
             repository.saveExport(exportEntity)

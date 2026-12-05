@@ -53,6 +53,7 @@ object SignalAnalyzer {
         silenceDb: Int,
         targetDurationSec: Int,
         maxClips: Int,
+        exactDuration: Boolean = settings.exactClipDuration,
         onProgress: (Int, String) -> Unit
     ): FullAnalysisOutput = withContext(Dispatchers.IO) {
         val dur = durationSec.coerceAtLeast(1.0f)
@@ -71,6 +72,7 @@ object SignalAnalyzer {
                 numBins = numBins,
                 silenceDb = silenceDb,
                 minSilenceSec = settings.minSilenceSec,
+                liteMode = settings.liteMode,
                 rmsOut = rmsSec,
                 peakOut = peakSec,
                 silenceOut = silenceIntervals,
@@ -90,6 +92,7 @@ object SignalAnalyzer {
             uri = uri,
             durationSec = dur,
             numBins = numBins,
+            liteMode = settings.liteMode,
             motionOut = motionSec,
             sceneBinsOut = sceneBins,
             sceneEventsOut = sceneEvents,
@@ -156,7 +159,8 @@ object SignalAnalyzer {
             motHigh = motHigh,
             hasAudio = hasAudio,
             targetDur = targetDurationSec,
-            maxClips = maxClips
+            maxClips = maxClips,
+            exactDuration = exactDuration
         )
 
         val analysisData = AnalysisResultData(
@@ -205,6 +209,7 @@ object SignalAnalyzer {
         numBins: Int,
         silenceDb: Int,
         minSilenceSec: Float,
+        liteMode: Boolean,
         rmsOut: FloatArray,
         peakOut: FloatArray,
         silenceOut: MutableList<SilenceInterval>,
@@ -245,7 +250,7 @@ object SignalAnalyzer {
             codec.start()
 
             val bufferInfo = MediaCodec.BufferInfo()
-            val frameStride = 4
+            val frameStride = if (liteMode) 8 else 4
             val invSampleRate = 1f / max(8000, sampleRate)
 
             fun accumulateOutputBuffer(outBuf: java.nio.ByteBuffer, size: Int, offset: Int, ptsUs: Long) {
@@ -433,15 +438,20 @@ object SignalAnalyzer {
         uri: Uri,
         durationSec: Float,
         numBins: Int,
+        liteMode: Boolean,
         motionOut: FloatArray,
         sceneBinsOut: FloatArray,
         sceneEventsOut: MutableList<SceneEvent>,
         onProgress: (Int) -> Unit
     ) {
-        val w = 64
-        val h = 36
+        val w = if (liteMode) 48 else 64
+        val h = if (liteMode) 27 else 36
         val frameSize = w * h
-        val sampleCount = ceil(durationSec).toInt().coerceIn(10, 40)
+        val sampleCount = if (liteMode) {
+            ceil(durationSec * 0.5f).toInt().coerceIn(8, 20)
+        } else {
+            ceil(durationSec).toInt().coerceIn(10, 40)
+        }
         val stepSec = durationSec / sampleCount
 
         val motionAccum = FloatArray(numBins)
@@ -522,22 +532,26 @@ object SignalAnalyzer {
         motHigh: Float,
         hasAudio: Boolean,
         targetDur: Int,
-        maxClips: Int
+        maxClips: Int,
+        exactDuration: Boolean = true
     ): List<CandidateClip> {
         val n = rmsSec.size
         if (durationSec <= 3f || n == 0) return emptyList()
 
-        val durList = if (durationSec <= targetDur + 3f) {
+        val safeTargetDur = targetDur.coerceIn(5, max(5, floor(durationSec).toInt()))
+        val durList = if (durationSec <= targetDur + 1f) {
             listOf(durationSec.roundToInt().coerceAtLeast(3))
+        } else if (exactDuration) {
+            listOf(safeTargetDur)
         } else {
             listOf(
-                (targetDur - 10).coerceIn(12, durationSec.toInt()),
-                targetDur.coerceIn(12, durationSec.toInt()),
-                (targetDur + 12).coerceIn(15, min(90f, durationSec).toInt())
+                (targetDur - 10).coerceIn(8, durationSec.toInt()),
+                safeTargetDur,
+                (targetDur + 12).coerceIn(12, min(180f, durationSec).toInt())
             ).distinct().sorted()
         }
 
-        val step = (targetDur / 6).coerceIn(2, 5)
+        val step = (safeTargetDur / 6).coerceIn(2, 5)
         val rawCandidates = mutableListOf<CandidateClip>()
 
         for (wDur in durList) {
@@ -593,22 +607,34 @@ object SignalAnalyzer {
 
                 var sT = startI.toFloat()
                 var eT = min(durationSec, endI.toFloat())
-                for (sil in silenceIntervals) {
-                    if (abs(sil.endSec - sT) <= 1.5f && (eT - sil.endSec) >= 10f) {
-                        sT = sil.endSec
-                        break
+                if (exactDuration) {
+                    val requestedLen = min(durationSec, wDur.toFloat())
+                    for (sil in silenceIntervals) {
+                        if (abs(sil.endSec - sT) <= 1.5f) {
+                            sT = sil.endSec
+                            break
+                        }
                     }
-                }
-                for (sil in silenceIntervals) {
-                    if (abs(sil.startSec - eT) <= 1.5f && (sil.startSec - sT) >= 10f) {
-                        eT = sil.startSec
-                        break
+                    sT = sT.coerceIn(0f, max(0f, durationSec - requestedLen))
+                    eT = (sT + requestedLen).coerceAtMost(durationSec)
+                } else {
+                    for (sil in silenceIntervals) {
+                        if (abs(sil.endSec - sT) <= 1.5f && (eT - sil.endSec) >= 8f) {
+                            sT = sil.endSec
+                            break
+                        }
                     }
-                }
-                for (ev in sceneEvents) {
-                    if (abs(ev.timeSec - sT) <= 1f && (eT - ev.timeSec) >= 10f) {
-                        sT = ev.timeSec
-                        break
+                    for (sil in silenceIntervals) {
+                        if (abs(sil.startSec - eT) <= 1.5f && (sil.startSec - sT) >= 8f) {
+                            eT = sil.startSec
+                            break
+                        }
+                    }
+                    for (ev in sceneEvents) {
+                        if (abs(ev.timeSec - sT) <= 1f && (eT - ev.timeSec) >= 8f) {
+                            sT = ev.timeSec
+                            break
+                        }
                     }
                 }
 

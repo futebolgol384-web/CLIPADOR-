@@ -1,6 +1,7 @@
 package com.example.ui.screens
 
 import android.graphics.Bitmap
+import android.graphics.Typeface
 import android.net.Uri
 import android.view.TextureView
 import androidx.compose.foundation.BorderStroke
@@ -29,6 +30,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
@@ -79,6 +81,7 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -91,6 +94,7 @@ import androidx.compose.ui.text.TextMeasurer
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
@@ -99,6 +103,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import com.example.engine.CaptionAiResult
 import com.example.engine.ClipTranscriptionResult
@@ -191,7 +196,15 @@ fun EditorScreen(
         mutableFloatStateOf(activeClip?.startSec ?: 0f)
     }
     var endSec by remember(activeClip?.id, activeVideo?.id) {
-        mutableFloatStateOf(activeClip?.endSec ?: (activeVideo?.durationSec?.coerceAtMost(30f) ?: 15f))
+        mutableFloatStateOf(
+            activeClip?.endSec ?: (activeVideo?.durationSec?.coerceAtMost(uiState.settings.targetClipDuration.toFloat()) ?: 30f)
+        )
+    }
+    var customDurInput by remember(activeClip?.id, activeVideo?.id) {
+        val initEnd = activeClip?.endSec
+            ?: (activeVideo?.durationSec?.coerceAtMost(uiState.settings.targetClipDuration.toFloat()) ?: 30f)
+        val initStart = activeClip?.startSec ?: 0f
+        mutableStateOf(((initEnd - initStart).roundToInt().coerceAtLeast(1)).toString())
     }
     var resolutionId by remember(activeClip?.id, activeVideo?.id) {
         mutableStateOf(activeClip?.resolution ?: uiState.settings.defaultResolution.id)
@@ -257,16 +270,33 @@ fun EditorScreen(
     var segmentPlayActive by remember { mutableStateOf(false) }
     var loopSegment by remember { mutableStateOf(false) }
 
+    val isLiteMode = uiState.settings.liteMode
     val exoPlayer = remember(context) {
-        ExoPlayer.Builder(context).build()
+        val loadControl = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(2500, 10_000, 400, 1000)
+            .build()
+        ExoPlayer.Builder(context)
+            .setLoadControl(loadControl)
+            .build()
     }
     val textureView = remember(context) {
         TextureView(context)
     }
-    val previewBufferBitmap = remember {
-        Bitmap.createBitmap(320, 180, Bitmap.Config.RGB_565)
+    val previewBufferBitmap = remember(isLiteMode) {
+        val w = if (isLiteMode) 240 else 320
+        val h = if (isLiteMode) 135 else 180
+        Bitmap.createBitmap(w, h, Bitmap.Config.RGB_565)
+    }
+    val previewImageBitmap = remember(previewBufferBitmap) {
+        previewBufferBitmap.asImageBitmap()
     }
     var previewTick by remember { mutableIntStateOf(0) }
+
+    DisposableEffect(previewBufferBitmap) {
+        onDispose {
+            previewBufferBitmap.recycle()
+        }
+    }
 
     DisposableEffect(exoPlayer) {
         val listener = object : Player.Listener {
@@ -280,7 +310,6 @@ fun EditorScreen(
             exoPlayer.removeListener(listener)
             exoPlayer.clearVideoTextureView(textureView)
             exoPlayer.release()
-            previewBufferBitmap.recycle()
         }
     }
 
@@ -309,12 +338,17 @@ fun EditorScreen(
         }
     }
 
-    // Poll player position & refresh live 9:16 portrait preview
-    LaunchedEffect(activeVideo?.id, isPlaying) {
+    // Poll player position & refresh live 9:16 portrait preview (idle-zero GPU readback when paused)
+    LaunchedEffect(activeVideo?.id, isPlaying, isLiteMode, previewBufferBitmap) {
+        var lastPosMs = -1L
+        var settleFrames = 2
         while (true) {
             if (activeVideo != null) {
-                val posSec = (exoPlayer.currentPosition / 1000f).coerceIn(0f, activeVideo.durationSec)
-                currentTimeSec = posSec
+                val posMs = exoPlayer.currentPosition.coerceAtLeast(0L)
+                val posSec = (posMs / 1000f).coerceIn(0f, activeVideo.durationSec)
+                if (kotlin.math.abs(currentTimeSec - posSec) > 0.02f) {
+                    currentTimeSec = posSec
+                }
                 if (segmentPlayActive && posSec >= endSec) {
                     if (loopSegment) {
                         exoPlayer.seekTo((startSec * 1000f).toLong())
@@ -323,14 +357,26 @@ fun EditorScreen(
                         segmentPlayActive = false
                     }
                 }
-                if (textureView.isAvailable && textureView.width > 0 && textureView.height > 0) {
+                if (posMs != lastPosMs) {
+                    settleFrames = 2
+                    lastPosMs = posMs
+                }
+                val shouldCapture = isPlaying || settleFrames > 0 || previewTick == 0
+                if (shouldCapture && textureView.isAvailable && textureView.width > 0 && textureView.height > 0) {
                     runCatching {
                         textureView.getBitmap(previewBufferBitmap)
+                        if (settleFrames > 0) settleFrames--
                         previewTick++
                     }
                 }
             }
-            delay(if (isPlaying) 50L else 180L)
+            delay(
+                when {
+                    isPlaying && isLiteMode -> 85L
+                    isPlaying -> 66L
+                    else -> 180L
+                }
+            )
         }
     }
 
@@ -428,7 +474,9 @@ fun EditorScreen(
                             if (activeVideo != null) {
                                 clipTitle = "Clipe Manual"
                                 startSec = currentTimeSec
-                                endSec = (currentTimeSec + 15f).coerceAtMost(activeVideo.durationSec)
+                                endSec = (currentTimeSec + uiState.settings.targetClipDuration.toFloat())
+                                    .coerceAtMost(activeVideo.durationSec)
+                                customDurInput = ((endSec - startSec).roundToInt().coerceAtLeast(1)).toString()
                             }
                         },
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 14.dp),
@@ -716,8 +764,10 @@ fun EditorScreen(
                                     onClick = {
                                         startSec = currentTimeSec.coerceAtMost((activeVideo.durationSec - 0.5f).coerceAtLeast(0f))
                                         if (endSec <= startSec + 0.5f) {
-                                            endSec = (startSec + 15f).coerceAtMost(activeVideo.durationSec)
+                                            endSec = (startSec + uiState.settings.targetClipDuration.toFloat())
+                                                .coerceAtMost(activeVideo.durationSec)
                                         }
+                                        customDurInput = ((endSec - startSec).roundToInt().coerceAtLeast(1)).toString()
                                         if (!isSplitMode && autoFollow) {
                                             onRecalculateTrack(activeVideo.id, startSec, endSec)
                                         }
@@ -729,6 +779,7 @@ fun EditorScreen(
                                 OutlinedButton(
                                     onClick = {
                                         endSec = currentTimeSec.coerceAtLeast((startSec + 0.5f).coerceAtMost(activeVideo.durationSec))
+                                        customDurInput = ((endSec - startSec).roundToInt().coerceAtLeast(1)).toString()
                                         if (!isSplitMode && autoFollow) {
                                             onRecalculateTrack(activeVideo.id, startSec, endSec)
                                         }
@@ -749,6 +800,108 @@ fun EditorScreen(
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Checkbox(checked = loopSegment, onCheckedChange = { loopSegment = it })
                                     Text("Loop", style = MaterialTheme.typography.bodySmall)
+                                }
+                            }
+
+                            val applyCustomDurationSec: (Float) -> Unit = { targetLen ->
+                                val maxClipDur = activeVideo.durationSec.coerceAtLeast(1f)
+                                val clampedLen = targetLen.coerceIn(1f, maxClipDur)
+                                var newStart = startSec.coerceIn(0f, (maxClipDur - 0.5f).coerceAtLeast(0f))
+                                var newEnd = newStart + clampedLen
+                                if (newEnd > activeVideo.durationSec) {
+                                    newEnd = activeVideo.durationSec
+                                    newStart = (newEnd - clampedLen).coerceAtLeast(0f)
+                                }
+                                startSec = newStart
+                                endSec = newEnd
+                                customDurInput = ((newEnd - newStart).roundToInt().coerceAtLeast(1)).toString()
+                                if (!isSplitMode && autoFollow) {
+                                    onRecalculateTrack(activeVideo.id, newStart, newEnd)
+                                }
+                            }
+
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(VnixBg)
+                                    .border(1.dp, VnixBorder, RoundedCornerShape(10.dp))
+                                    .padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                val currentClipLen = (endSec - startSec).coerceAtLeast(0f)
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text("Duração do Corte", style = MaterialTheme.typography.titleSmall)
+                                    MetricChip(
+                                        label = "${"%.1f".format(currentClipLen)}s",
+                                        accentColor = VnixCyan
+                                    )
+                                }
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    listOf(15, 30, 45, 60).forEach { sec ->
+                                        FilterChip(
+                                            selected = kotlin.math.abs(currentClipLen - sec) < 0.25f,
+                                            onClick = { applyCustomDurationSec(sec.toFloat()) },
+                                            label = { Text("${sec}s") }
+                                        )
+                                    }
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            applyCustomDurationSec((currentClipLen - 1f).coerceAtLeast(1f))
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                        modifier = Modifier.height(48.dp)
+                                    ) {
+                                        Text("-1s")
+                                    }
+                                    OutlinedTextField(
+                                        value = customDurInput,
+                                        onValueChange = { raw ->
+                                            customDurInput = raw.filter { it.isDigit() }.take(3)
+                                        },
+                                        label = { Text("Segundos") },
+                                        singleLine = true,
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .testTag("editor_custom_duration_input")
+                                    )
+                                    OutlinedButton(
+                                        onClick = {
+                                            val parsed = customDurInput.toFloatOrNull()
+                                            if (parsed != null && parsed >= 1f) {
+                                                applyCustomDurationSec(parsed)
+                                            }
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                        modifier = Modifier
+                                            .height(48.dp)
+                                            .testTag("editor_apply_duration_button")
+                                    ) {
+                                        Text("Aplicar")
+                                    }
+                                    OutlinedButton(
+                                        onClick = {
+                                            applyCustomDurationSec(currentClipLen + 1f)
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                        modifier = Modifier.height(48.dp)
+                                    ) {
+                                        Text("+1s")
+                                    }
                                 }
                             }
 
@@ -1057,154 +1210,40 @@ fun EditorScreen(
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
-                                Canvas(
-                                    modifier = Modifier
-                                        .width(198.dp)
-                                        .height(352.dp)
-                                        .clip(RoundedCornerShape(14.dp))
-                                        .background(Color(0xFF030509))
-                                        .border(2.dp, VnixPrimary, RoundedCornerShape(14.dp))
-                                        .testTag("split_live_preview_canvas")
-                                ) {
-                                    val tick = previewTick
-                                    val outWInt = size.width.roundToInt().coerceAtLeast(1)
-                                    val outHInt = size.height.roundToInt().coerceAtLeast(2)
-                                    val splitY = (size.height * clampedSplit.faceRatio)
-                                        .roundToInt()
-                                        .coerceIn(1, outHInt - 1)
-
-                                    if (tick >= 0 && textureView.isAvailable) {
-                                        val bmpW = previewBufferBitmap.width
-                                        val bmpH = previewBufferBitmap.height
-                                        val fRect = SplitLayoutHelper.effectiveFaceSampleRect(
-                                            clampedSplit,
-                                            activeVideo.width,
-                                            activeVideo.height
-                                        )
-                                        val gRect = SplitLayoutHelper.effectiveGameSampleRect(
-                                            clampedSplit,
-                                            activeVideo.width,
-                                            activeVideo.height
-                                        )
-                                        val imgBitmap = previewBufferBitmap.asImageBitmap()
-
-                                        val fx = (fRect.left * bmpW).roundToInt().coerceIn(0, bmpW - 1)
-                                        val fy = (fRect.top * bmpH).roundToInt().coerceIn(0, bmpH - 1)
-                                        val fw = (fRect.width * bmpW).roundToInt().coerceIn(1, bmpW - fx)
-                                        val fh = (fRect.height * bmpH).roundToInt().coerceIn(1, bmpH - fy)
-                                        drawImage(
-                                            image = imgBitmap,
-                                            srcOffset = IntOffset(fx, fy),
-                                            srcSize = IntSize(fw, fh),
-                                            dstOffset = IntOffset.Zero,
-                                            dstSize = IntSize(outWInt, splitY)
-                                        )
-
-                                        val gx = (gRect.left * bmpW).roundToInt().coerceIn(0, bmpW - 1)
-                                        val gy = (gRect.top * bmpH).roundToInt().coerceIn(0, bmpH - 1)
-                                        val gw = (gRect.width * bmpW).roundToInt().coerceIn(1, bmpW - gx)
-                                        val gh = (gRect.height * bmpH).roundToInt().coerceIn(1, bmpH - gy)
-                                        drawImage(
-                                            image = imgBitmap,
-                                            srcOffset = IntOffset(gx, gy),
-                                            srcSize = IntSize(gw, gh),
-                                            dstOffset = IntOffset(0, splitY),
-                                            dstSize = IntSize(outWInt, outHInt - splitY)
-                                        )
-                                    }
-
-                                    drawLine(
-                                        color = Color.White.copy(alpha = 0.55f),
-                                        start = Offset(0f, splitY.toFloat()),
-                                        end = Offset(size.width, splitY.toFloat()),
-                                        strokeWidth = 2f
-                                    )
-                                    drawRect(
-                                        color = VnixPrimary.copy(alpha = 0.35f),
-                                        topLeft = Offset(0f, 0f),
-                                        size = Size(size.width, splitY.toFloat()),
-                                        style = Stroke(width = 2f)
-                                    )
-                                    drawRect(
-                                        color = VnixEmerald.copy(alpha = 0.35f),
-                                        topLeft = Offset(0f, splitY.toFloat()),
-                                        size = Size(size.width, size.height - splitY.toFloat()),
-                                        style = Stroke(width = 2f)
-                                    )
-                                    val relSec = (currentTimeSec - startSec).coerceAtLeast(0f)
-                                    val capState = CaptionRenderer.resolveActiveState(captions, relSec, captionStyle)
-                                    if (capState != null) {
-                                        drawIntoCanvas { canvas ->
-                                            CaptionRenderer.drawCaptionOnCanvas(
-                                                canvas = canvas.nativeCanvas,
-                                                widthPx = size.width.roundToInt(),
-                                                heightPx = size.height.roundToInt(),
-                                                state = capState,
-                                                rawStyle = captionStyle,
-                                                typeface = captionTypeface
-                                            )
-                                        }
-                                    }
-                                }
+                                SplitPortraitPreviewCanvas(
+                                    previewTickProvider = { previewTick },
+                                    previewImageBitmap = previewImageBitmap,
+                                    previewBufferWidth = previewBufferBitmap.width,
+                                    previewBufferHeight = previewBufferBitmap.height,
+                                    isTextureAvailableProvider = { textureView.isAvailable },
+                                    clampedSplit = clampedSplit,
+                                    videoWidth = activeVideo.width,
+                                    videoHeight = activeVideo.height,
+                                    relTimeSec = (currentTimeSec - startSec).coerceAtLeast(0f),
+                                    captions = captions,
+                                    captionStyle = captionStyle,
+                                    captionTypeface = captionTypeface
+                                )
                             } else {
                                 // Normal Mode: preserve exact existing interactive 9:16 preview & controls
-                                Canvas(
-                                    modifier = Modifier
-                                        .width(198.dp)
-                                        .height(352.dp)
-                                        .clip(RoundedCornerShape(14.dp))
-                                        .background(Color(0xFF030509))
-                                        .border(2.dp, VnixCyan, RoundedCornerShape(14.dp))
-                                        .pointerInput(Unit) {
-                                            detectDragGestures { change, dragAmount ->
-                                                change.consume()
-                                                offsetX = (offsetX - (dragAmount.x / size.width) * 1.4f).coerceIn(-1f, 1f)
-                                                offsetY = (offsetY - (dragAmount.y / size.height) * 1.4f).coerceIn(-1f, 1f)
-                                            }
-                                        }
-                                ) {
-                                    val tick = previewTick
-                                    if (tick >= 0 && textureView.isAvailable) {
-                                        val bmpW = previewBufferBitmap.width
-                                        val bmpH = previewBufferBitmap.height
-                                        val bmpBox = MotionTracker.computeCropBox(bmpW, bmpH, zoom)
-                                        val (sx, sy) = MotionTracker.cropXYFromFocus(
-                                            bmpW,
-                                            bmpH,
-                                            bmpBox.cropWidth,
-                                            bmpBox.cropHeight,
-                                            focusPair.first,
-                                            focusPair.second
-                                        )
-                                        drawImage(
-                                            image = previewBufferBitmap.asImageBitmap(),
-                                            srcOffset = IntOffset(sx, sy),
-                                            srcSize = IntSize(bmpBox.cropWidth, bmpBox.cropHeight),
-                                            dstOffset = IntOffset.Zero,
-                                            dstSize = IntSize(size.width.roundToInt(), size.height.roundToInt())
-                                        )
+                                NormalPortraitPreviewCanvas(
+                                    previewTickProvider = { previewTick },
+                                    previewImageBitmap = previewImageBitmap,
+                                    previewBufferWidth = previewBufferBitmap.width,
+                                    previewBufferHeight = previewBufferBitmap.height,
+                                    isTextureAvailableProvider = { textureView.isAvailable },
+                                    zoom = zoom,
+                                    focusX = focusPair.first,
+                                    focusY = focusPair.second,
+                                    relTimeSec = (currentTimeSec - startSec).coerceAtLeast(0f),
+                                    captions = captions,
+                                    captionStyle = captionStyle,
+                                    captionTypeface = captionTypeface,
+                                    onDragDelta = { dxNorm, dyNorm ->
+                                        offsetX = (offsetX - dxNorm * 1.4f).coerceIn(-1f, 1f)
+                                        offsetY = (offsetY - dyNorm * 1.4f).coerceIn(-1f, 1f)
                                     }
-                                    drawRect(
-                                        color = Color.White.copy(alpha = 0.18f),
-                                        topLeft = Offset(12f, 36f),
-                                        size = Size(size.width - 24f, size.height - 96f),
-                                        style = Stroke(width = 1.5f)
-                                    )
-                                    val relSec = (currentTimeSec - startSec).coerceAtLeast(0f)
-                                    val capState = CaptionRenderer.resolveActiveState(captions, relSec, captionStyle)
-                                    if (capState != null) {
-                                        drawIntoCanvas { canvas ->
-                                            CaptionRenderer.drawCaptionOnCanvas(
-                                                canvas = canvas.nativeCanvas,
-                                                widthPx = size.width.roundToInt(),
-                                                heightPx = size.height.roundToInt(),
-                                                state = capState,
-                                                rawStyle = captionStyle,
-                                                typeface = captionTypeface
-                                            )
-                                        }
-                                    }
-                                }
+                                )
 
                                 Text(
                                     text = "Arraste sobre a prévia 9:16 para ajustar o enquadramento",
@@ -1499,4 +1538,177 @@ private fun DrawScope.drawSplitOverlayBox(
         textLayoutResult = measured,
         topLeft = Offset(pillX + padX, pillY + padY)
     )
+}
+
+@Composable
+private fun SplitPortraitPreviewCanvas(
+    previewTickProvider: () -> Int,
+    previewImageBitmap: ImageBitmap,
+    previewBufferWidth: Int,
+    previewBufferHeight: Int,
+    isTextureAvailableProvider: () -> Boolean,
+    clampedSplit: SplitLayout,
+    videoWidth: Int,
+    videoHeight: Int,
+    relTimeSec: Float,
+    captions: List<CaptionSegment>,
+    captionStyle: CaptionStyle,
+    captionTypeface: Typeface
+) {
+    Canvas(
+        modifier = Modifier
+            .width(198.dp)
+            .height(352.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .background(Color(0xFF030509))
+            .border(2.dp, VnixPrimary, RoundedCornerShape(14.dp))
+            .testTag("split_live_preview_canvas")
+    ) {
+        val tick = previewTickProvider()
+        val outWInt = size.width.roundToInt().coerceAtLeast(1)
+        val outHInt = size.height.roundToInt().coerceAtLeast(2)
+        val splitY = (size.height * clampedSplit.faceRatio)
+            .roundToInt()
+            .coerceIn(1, outHInt - 1)
+
+        if (tick >= 0 && isTextureAvailableProvider()) {
+            val fRect = SplitLayoutHelper.effectiveFaceSampleRect(
+                clampedSplit,
+                videoWidth,
+                videoHeight
+            )
+            val gRect = SplitLayoutHelper.effectiveGameSampleRect(
+                clampedSplit,
+                videoWidth,
+                videoHeight
+            )
+
+            val fx = (fRect.left * previewBufferWidth).roundToInt().coerceIn(0, previewBufferWidth - 1)
+            val fy = (fRect.top * previewBufferHeight).roundToInt().coerceIn(0, previewBufferHeight - 1)
+            val fw = (fRect.width * previewBufferWidth).roundToInt().coerceIn(1, previewBufferWidth - fx)
+            val fh = (fRect.height * previewBufferHeight).roundToInt().coerceIn(1, previewBufferHeight - fy)
+            drawImage(
+                image = previewImageBitmap,
+                srcOffset = IntOffset(fx, fy),
+                srcSize = IntSize(fw, fh),
+                dstOffset = IntOffset.Zero,
+                dstSize = IntSize(outWInt, splitY)
+            )
+
+            val gx = (gRect.left * previewBufferWidth).roundToInt().coerceIn(0, previewBufferWidth - 1)
+            val gy = (gRect.top * previewBufferHeight).roundToInt().coerceIn(0, previewBufferHeight - 1)
+            val gw = (gRect.width * previewBufferWidth).roundToInt().coerceIn(1, previewBufferWidth - gx)
+            val gh = (gRect.height * previewBufferHeight).roundToInt().coerceIn(1, previewBufferHeight - gy)
+            drawImage(
+                image = previewImageBitmap,
+                srcOffset = IntOffset(gx, gy),
+                srcSize = IntSize(gw, gh),
+                dstOffset = IntOffset(0, splitY),
+                dstSize = IntSize(outWInt, outHInt - splitY)
+            )
+        }
+
+        drawLine(
+            color = Color.White.copy(alpha = 0.55f),
+            start = Offset(0f, splitY.toFloat()),
+            end = Offset(size.width, splitY.toFloat()),
+            strokeWidth = 2f
+        )
+        drawRect(
+            color = VnixPrimary.copy(alpha = 0.35f),
+            topLeft = Offset(0f, 0f),
+            size = Size(size.width, splitY.toFloat()),
+            style = Stroke(width = 2f)
+        )
+        drawRect(
+            color = VnixEmerald.copy(alpha = 0.35f),
+            topLeft = Offset(0f, splitY.toFloat()),
+            size = Size(size.width, size.height - splitY.toFloat()),
+            style = Stroke(width = 2f)
+        )
+        val capState = CaptionRenderer.resolveActiveState(captions, relTimeSec, captionStyle)
+        if (capState != null) {
+            drawIntoCanvas { canvas ->
+                CaptionRenderer.drawCaptionOnCanvas(
+                    canvas = canvas.nativeCanvas,
+                    widthPx = size.width.roundToInt(),
+                    heightPx = size.height.roundToInt(),
+                    state = capState,
+                    rawStyle = captionStyle,
+                    typeface = captionTypeface
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun NormalPortraitPreviewCanvas(
+    previewTickProvider: () -> Int,
+    previewImageBitmap: ImageBitmap,
+    previewBufferWidth: Int,
+    previewBufferHeight: Int,
+    isTextureAvailableProvider: () -> Boolean,
+    zoom: Float,
+    focusX: Float,
+    focusY: Float,
+    relTimeSec: Float,
+    captions: List<CaptionSegment>,
+    captionStyle: CaptionStyle,
+    captionTypeface: Typeface,
+    onDragDelta: (dxNorm: Float, dyNorm: Float) -> Unit
+) {
+    Canvas(
+        modifier = Modifier
+            .width(198.dp)
+            .height(352.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .background(Color(0xFF030509))
+            .border(2.dp, VnixCyan, RoundedCornerShape(14.dp))
+            .pointerInput(Unit) {
+                detectDragGestures { change, dragAmount ->
+                    change.consume()
+                    onDragDelta(dragAmount.x / size.width, dragAmount.y / size.height)
+                }
+            }
+    ) {
+        val tick = previewTickProvider()
+        if (tick >= 0 && isTextureAvailableProvider()) {
+            val bmpBox = MotionTracker.computeCropBox(previewBufferWidth, previewBufferHeight, zoom)
+            val (sx, sy) = MotionTracker.cropXYFromFocus(
+                previewBufferWidth,
+                previewBufferHeight,
+                bmpBox.cropWidth,
+                bmpBox.cropHeight,
+                focusX,
+                focusY
+            )
+            drawImage(
+                image = previewImageBitmap,
+                srcOffset = IntOffset(sx, sy),
+                srcSize = IntSize(bmpBox.cropWidth, bmpBox.cropHeight),
+                dstOffset = IntOffset.Zero,
+                dstSize = IntSize(size.width.roundToInt(), size.height.roundToInt())
+            )
+        }
+        drawRect(
+            color = Color.White.copy(alpha = 0.18f),
+            topLeft = Offset(12f, 36f),
+            size = Size(size.width - 24f, size.height - 96f),
+            style = Stroke(width = 1.5f)
+        )
+        val capState = CaptionRenderer.resolveActiveState(captions, relTimeSec, captionStyle)
+        if (capState != null) {
+            drawIntoCanvas { canvas ->
+                CaptionRenderer.drawCaptionOnCanvas(
+                    canvas = canvas.nativeCanvas,
+                    widthPx = size.width.roundToInt(),
+                    heightPx = size.height.roundToInt(),
+                    state = capState,
+                    rawStyle = captionStyle,
+                    typeface = captionTypeface
+                )
+            }
+        }
+    }
 }

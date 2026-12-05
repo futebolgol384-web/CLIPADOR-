@@ -62,6 +62,7 @@ object VideoExporter {
         resolutionOverride: VideoResolution?,
         qualityPreset: EncodeQualityPreset,
         saveToGallery: Boolean,
+        liteMode: Boolean = false,
         onProgress: (Int, String) -> Unit
     ): ExportEntity {
         val resolution = resolutionOverride ?: VideoResolution.fromId(clip.resolution)
@@ -164,8 +165,8 @@ object VideoExporter {
 
         val editedBuilder = EditedMediaItem.Builder(mediaItem)
             .setEffects(Effects(emptyList(), allVideoEffects))
-        if (video.fps > 31f && (preset == ExportPreset.REELS || preset == ExportPreset.TIKTOK)) {
-            editedBuilder.setFrameRate(preset.maxFps)
+        if (video.fps > 31f && (liteMode || preset == ExportPreset.REELS || preset == ExportPreset.TIKTOK)) {
+            editedBuilder.setFrameRate(if (liteMode) 30 else preset.maxFps)
         }
         val editedMediaItem = editedBuilder.build()
 
@@ -177,7 +178,11 @@ object VideoExporter {
         val tmpFile = File(tmpDir, "tmp_$fileName")
         val finalFile = File(exportsDir, fileName)
 
-        val targetBitrate = if (outW >= 1080) qualityPreset.videoBitrate1080 else qualityPreset.videoBitrate720
+        val targetBitrate = when {
+            outW >= 1080 -> qualityPreset.videoBitrate1080
+            outW >= 720 -> qualityPreset.videoBitrate720
+            else -> qualityPreset.videoBitrate540
+        }
 
         onProgress(8, "Iniciando renderização ${outW}x${outH} (${preset.shortLabel})...")
 
@@ -241,6 +246,7 @@ object VideoExporter {
         suspendCancellableCoroutine<Unit> { cont: CancellableContinuation<Unit> ->
             mainHandler.post {
                 val encoderFactory = DefaultEncoderFactory.Builder(context)
+                    .setEnableFallback(true)
                     .setRequestedVideoEncoderSettings(
                         VideoEncoderSettings.Builder()
                             .setBitrate(targetBitrate)
