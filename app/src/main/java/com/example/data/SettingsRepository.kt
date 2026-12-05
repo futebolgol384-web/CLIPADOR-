@@ -28,6 +28,8 @@ class SettingsRepository(private val context: Context) {
         val TARGET_DURATION = intPreferencesKey("target_clip_duration")
         val MAX_AUTO_CLIPS = intPreferencesKey("max_auto_clips")
         val AUTO_SAVE_GALLERY = booleanPreferencesKey("auto_save_gallery")
+        val CLOUD_SERVER_URL = stringPreferencesKey("cloud_server_url")
+        val CLOUD_SERVER_TOKEN = stringPreferencesKey("cloud_server_token")
     }
 
     val settingsFlow: Flow<StudioSettings> = context.settingsDataStore.data.map { prefs ->
@@ -38,7 +40,9 @@ class SettingsRepository(private val context: Context) {
             minSilenceSec = (prefs[Keys.MIN_SILENCE_SEC] ?: 0.6f).coerceIn(0.2f, 3.0f),
             targetClipDuration = (prefs[Keys.TARGET_DURATION] ?: 30).coerceIn(10, 120),
             maxAutoClips = (prefs[Keys.MAX_AUTO_CLIPS] ?: 8).coerceIn(1, 20),
-            autoSaveGallery = prefs[Keys.AUTO_SAVE_GALLERY] ?: true
+            autoSaveGallery = prefs[Keys.AUTO_SAVE_GALLERY] ?: true,
+            cloudServerUrl = prefs[Keys.CLOUD_SERVER_URL] ?: "",
+            cloudServerToken = prefs[Keys.CLOUD_SERVER_TOKEN] ?: ""
         )
     }
 
@@ -53,6 +57,8 @@ class SettingsRepository(private val context: Context) {
             prefs[Keys.TARGET_DURATION] = settings.targetClipDuration.coerceIn(10, 120)
             prefs[Keys.MAX_AUTO_CLIPS] = settings.maxAutoClips.coerceIn(1, 20)
             prefs[Keys.AUTO_SAVE_GALLERY] = settings.autoSaveGallery
+            prefs[Keys.CLOUD_SERVER_URL] = settings.cloudServerUrl.trim()
+            prefs[Keys.CLOUD_SERVER_TOKEN] = settings.cloudServerToken.trim()
         }
     }
 }

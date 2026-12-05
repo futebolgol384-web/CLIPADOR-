@@ -2,6 +2,7 @@ package com.example
 
 import com.example.engine.MotionTracker
 import com.example.engine.SignalAnalyzer
+import com.example.media.CloudClipperClient
 import com.example.media.MediaProbe
 import com.example.model.SceneEvent
 import com.example.model.SilenceInterval
@@ -217,5 +218,25 @@ class VnixEngineUnitTest {
 
         assertEquals("Live CS2", MediaProbe.inferStreamDisplayName("https://cdn.example.com/live.m3u8", "Live CS2"))
         assertTrue(MediaProbe.inferStreamDisplayName("https://cdn.example.com/stream/live.m3u8", null).contains("live.m3u8"))
+    }
+
+    @Test
+    fun cloudClipperClient_validatesUrlsAndTimestamps() {
+        assertEquals(
+            "https://vnix-cloud-clipper.onrender.com",
+            CloudClipperClient.normalizeServerUrl("https://vnix-cloud-clipper.onrender.com/").getOrNull()
+        )
+        assertTrue(CloudClipperClient.normalizeServerUrl("").isFailure)
+        assertTrue(CloudClipperClient.normalizeServerUrl("ftp://bad.host").isFailure)
+
+        assertTrue(CloudClipperClient.validateSourcePageUrl("https://www.twitch.tv/videos/123456").isSuccess)
+        assertTrue(CloudClipperClient.validateSourcePageUrl("https://kick.com/streamer").isSuccess)
+        assertTrue(CloudClipperClient.validateSourcePageUrl("not-a-url").isFailure)
+
+        assertEquals(0, CloudClipperClient.parseStartTimeToSeconds("").getOrNull())
+        assertEquals(90, CloudClipperClient.parseStartTimeToSeconds("90").getOrNull())
+        assertEquals(150, CloudClipperClient.parseStartTimeToSeconds("02:30").getOrNull())
+        assertEquals(5050, CloudClipperClient.parseStartTimeToSeconds("01:24:10").getOrNull())
+        assertTrue(CloudClipperClient.parseStartTimeToSeconds("abc").isFailure)
     }
 }

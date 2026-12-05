@@ -106,7 +106,9 @@ data class StudioSettings(
     val minSilenceSec: Float = 0.6f,
     val targetClipDuration: Int = 30,
     val maxAutoClips: Int = 8,
-    val autoSaveGallery: Boolean = true
+    val autoSaveGallery: Boolean = true,
+    val cloudServerUrl: String = "",
+    val cloudServerToken: String = ""
 )
 
 enum class JobKind {

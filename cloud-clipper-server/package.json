@@ -1,0 +1,14 @@
+{
+  "name": "vnix-cloud-clipper-server",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Mini-servidor para resolver links e cortar trechos curtos de lives/VODs para o app VNIX Clipador sem baixar gigabytes no celular.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "express": "^4.21.2",
+    "helmet": "^8.1.0"
+  }
+}

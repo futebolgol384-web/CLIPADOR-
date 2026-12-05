@@ -189,6 +189,9 @@ object MediaProbe {
                 }
         }
 
+        if (sizeBytes <= 0L && uri.scheme == "file" && !uri.path.isNullOrBlank()) {
+            sizeBytes = runCatching { File(uri.path!!).length() }.getOrDefault(0L)
+        }
         if (sizeBytes <= 0L) {
             runCatching {
                 resolver.openAssetFileDescriptor(uri, "r")?.use { afd ->

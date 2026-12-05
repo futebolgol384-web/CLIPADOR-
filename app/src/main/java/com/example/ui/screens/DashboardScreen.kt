@@ -398,6 +398,8 @@ private fun VideoLibraryCard(
                     MetricChip("${video.width}x${video.height}", accentColor = VnixPrimary)
                     if (video.source == "stream-url") {
                         MetricChip("Stream", accentColor = VnixCyan)
+                    } else if (video.source == "cloud-clip") {
+                        MetricChip("Nuvem", accentColor = VnixEmerald)
                     }
                     if (video.analyzed) {
                         MetricChip("Analisado", accentColor = VnixEmerald)

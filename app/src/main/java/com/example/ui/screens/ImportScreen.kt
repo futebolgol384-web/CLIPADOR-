@@ -4,8 +4,12 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -18,41 +22,58 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Clear
+import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.PhotoLibrary
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import com.example.media.CloudClipperClient
 import com.example.media.MediaProbe
+import com.example.ui.theme.VnixBg
 import com.example.ui.theme.VnixBorder
 import com.example.ui.theme.VnixCard
 import com.example.ui.theme.VnixCoral
 import com.example.ui.theme.VnixCyan
 import com.example.ui.theme.VnixEmerald
 import com.example.ui.theme.VnixPrimary
+import kotlin.math.roundToInt
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ImportScreen(
+    cloudServerUrl: String,
+    cloudServerToken: String,
+    onSaveCloudSettings: (url: String, token: String) -> Unit,
+    onTestCloudServer: (url: String) -> Unit,
     onPickMediaUri: (uri: android.net.Uri, source: String, persistPermission: Boolean) -> Unit,
-    onImportStreamUrl: (url: String, customTitle: String?) -> Unit
+    onImportStreamUrl: (url: String, customTitle: String?) -> Unit,
+    onImportCloudTrim: (url: String, startTime: String, durationSec: Int, customTitle: String?) -> Unit
 ) {
     val photoPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia(),
@@ -72,9 +93,22 @@ fun ImportScreen(
         }
     )
 
-    var streamUrlText by remember { mutableStateOf("") }
-    var streamTitleText by remember { mutableStateOf("") }
-    var streamError by remember { mutableStateOf<String?>(null) }
+    var useCloudTrimmer by remember { mutableStateOf(true) }
+    var linkUrlText by remember { mutableStateOf("") }
+    var linkTitleText by remember { mutableStateOf("") }
+    var startTimeText by remember { mutableStateOf("00:00") }
+    var trimDurationSec by remember { mutableIntStateOf(45) }
+    var linkError by remember { mutableStateOf<String?>(null) }
+
+    var serverUrlDraft by remember(cloudServerUrl) { mutableStateOf(cloudServerUrl) }
+    var serverTokenDraft by remember(cloudServerToken) { mutableStateOf(cloudServerToken) }
+    var showServerConfig by remember { mutableStateOf(cloudServerUrl.isBlank()) }
+
+    LaunchedEffect(cloudServerUrl) {
+        if (cloudServerUrl.isBlank()) {
+            showServerConfig = true
+        }
+    }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -87,7 +121,7 @@ fun ImportScreen(
                 style = MaterialTheme.typography.headlineSmall
             )
             Text(
-                text = "Escolha arquivos do celular ou cole um link direto de stream (.m3u8, .mpd, .mp4) para clipar sem baixar o vídeo inteiro.",
+                text = "Corte apenas um trecho de lives pesadas pela nuvem (~20 MB em vez de 20 GB), abra streams diretos ou escolha arquivos do celular.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(top = 4.dp)
@@ -110,36 +144,74 @@ fun ImportScreen(
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         Icon(
-                            Icons.Filled.Link,
+                            imageVector = if (useCloudTrimmer) Icons.Filled.CloudDownload else Icons.Filled.Link,
                             contentDescription = null,
                             tint = VnixEmerald,
                             modifier = Modifier.size(26.dp)
                         )
                         Column {
-                            Text("1. Link de Live / VOD (Sem Baixar)", style = MaterialTheme.typography.titleMedium)
+                            Text("1. Link de Live / VOD (Sem Baixar 20 GB)", style = MaterialTheme.typography.titleMedium)
                             Text(
-                                "Cole URL direta .m3u8 (HLS), .mpd (DASH) ou .mp4 online. O app baixa só o trecho que você exportar.",
+                                text = if (useCloudTrimmer) {
+                                    "Puxa só o trecho escolhido (Twitch, Kick, etc.) pelo seu servidor na nuvem."
+                                } else {
+                                    "Cole URL direta .m3u8 (HLS), .mpd (DASH) ou .mp4 online sem usar servidor."
+                                },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
                     }
 
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        FilterChip(
+                            selected = useCloudTrimmer,
+                            onClick = {
+                                useCloudTrimmer = true
+                                linkError = null
+                            },
+                            label = { Text("Cortar na Nuvem (Twitch/Kick)") },
+                            modifier = Modifier.testTag("mode_cloud_trim_chip")
+                        )
+                        FilterChip(
+                            selected = !useCloudTrimmer,
+                            onClick = {
+                                useCloudTrimmer = false
+                                linkError = null
+                            },
+                            label = { Text("Stream Direto (.m3u8 / .mp4)") },
+                            modifier = Modifier.testTag("mode_direct_stream_chip")
+                        )
+                    }
+
                     OutlinedTextField(
-                        value = streamUrlText,
+                        value = linkUrlText,
                         onValueChange = {
-                            streamUrlText = it
-                            streamError = null
+                            linkUrlText = it
+                            linkError = null
                         },
-                        label = { Text("Link do stream (.m3u8, .mpd ou .mp4)") },
-                        placeholder = { Text("https://.../live.m3u8") },
+                        label = {
+                            Text(
+                                if (useCloudTrimmer) "Link da live ou VOD (Twitch, Kick, etc.)"
+                                else "Link direto do stream (.m3u8, .mpd ou .mp4)"
+                            )
+                        },
+                        placeholder = {
+                            Text(
+                                if (useCloudTrimmer) "https://www.twitch.tv/videos/... ou https://kick.com/..."
+                                else "https://.../live.m3u8"
+                            )
+                        },
                         singleLine = true,
-                        isError = streamError != null,
+                        isError = linkError != null,
                         trailingIcon = {
-                            if (streamUrlText.isNotEmpty()) {
+                            if (linkUrlText.isNotEmpty()) {
                                 IconButton(onClick = {
-                                    streamUrlText = ""
-                                    streamError = null
+                                    linkUrlText = ""
+                                    linkError = null
                                 }) {
                                     Icon(Icons.Filled.Clear, contentDescription = "Limpar link")
                                 }
@@ -150,47 +222,203 @@ fun ImportScreen(
                             .testTag("stream_url_input")
                     )
 
-                    if (streamError != null) {
+                    if (useCloudTrimmer) {
+                        OutlinedTextField(
+                            value = startTimeText,
+                            onValueChange = {
+                                startTimeText = it
+                                linkError = null
+                            },
+                            label = { Text("Início do momento (MM:SS, HH:MM:SS ou segundos)") },
+                            placeholder = { Text("Ex: 01:24:10 ou 90") },
+                            singleLine = true,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("cloud_start_time_input")
+                        )
+
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text("Duração do trecho", style = MaterialTheme.typography.bodySmall)
+                                Text(
+                                    text = "${trimDurationSec}s",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = VnixEmerald
+                                )
+                            }
+                            Slider(
+                                value = trimDurationSec.toFloat(),
+                                onValueChange = { trimDurationSec = it.roundToInt().coerceIn(5, 180) },
+                                valueRange = 5f..180f,
+                                modifier = Modifier.testTag("cloud_duration_slider")
+                            )
+                        }
+                    }
+
+                    if (linkError != null) {
                         Text(
-                            text = streamError ?: "",
+                            text = linkError ?: "",
                             style = MaterialTheme.typography.bodySmall,
                             color = VnixCoral
                         )
                     }
 
                     OutlinedTextField(
-                        value = streamTitleText,
-                        onValueChange = { streamTitleText = it },
-                        label = { Text("Nome da Live / Vídeo (opcional)") },
-                        placeholder = { Text("Ex.: Live Ranked") },
+                        value = linkTitleText,
+                        onValueChange = { linkTitleText = it },
+                        label = { Text("Nome do clipe / live (opcional)") },
+                        placeholder = { Text("Ex.: Jogada Final") },
                         singleLine = true,
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("stream_title_input")
                     )
 
+                    if (useCloudTrimmer) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = if (cloudServerUrl.isNotBlank()) "Servidor: $cloudServerUrl" else "Servidor nuvem não configurado",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (cloudServerUrl.isNotBlank()) VnixCyan else VnixCoral,
+                                modifier = Modifier.weight(1f)
+                            )
+                            OutlinedButton(
+                                onClick = { showServerConfig = !showServerConfig },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                            ) {
+                                Icon(Icons.Filled.Settings, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text(if (showServerConfig) "Ocultar" else "Configurar")
+                            }
+                        }
+
+                        if (showServerConfig) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(VnixBg)
+                                    .border(1.dp, VnixBorder, RoundedCornerShape(12.dp))
+                                    .padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = "Suba a pasta cloud-clipper-server do seu GitHub no Render.com (grátis pelo navegador do celular) e cole a URL abaixo:",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                OutlinedTextField(
+                                    value = serverUrlDraft,
+                                    onValueChange = { serverUrlDraft = it },
+                                    label = { Text("URL do Servidor Nuvem") },
+                                    placeholder = { Text("https://vnix-cloud-clipper.onrender.com") },
+                                    singleLine = true,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("cloud_server_url_input")
+                                )
+                                OutlinedTextField(
+                                    value = serverTokenDraft,
+                                    onValueChange = { serverTokenDraft = it },
+                                    label = { Text("Token de acesso (opcional)") },
+                                    placeholder = { Text("CLIPPER_API_TOKEN se você definiu no Render") },
+                                    singleLine = true,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("cloud_server_token_input")
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    OutlinedButton(
+                                        onClick = { onTestCloudServer(serverUrlDraft) },
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Text("Testar")
+                                    }
+                                    Button(
+                                        onClick = {
+                                            onSaveCloudSettings(serverUrlDraft, serverTokenDraft)
+                                            showServerConfig = false
+                                        },
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .testTag("save_cloud_server_button")
+                                    ) {
+                                        Text("Salvar")
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     Button(
                         onClick = {
-                            MediaProbe.validateStreamUrl(streamUrlText)
-                                .onSuccess { validUrl ->
-                                    streamError = null
-                                    onImportStreamUrl(validUrl, streamTitleText.trim().ifBlank { null })
+                            if (useCloudTrimmer) {
+                                if (serverUrlDraft.isNotBlank() && serverUrlDraft.trim().trimEnd('/') != cloudServerUrl) {
+                                    onSaveCloudSettings(serverUrlDraft, serverTokenDraft)
                                 }
-                                .onFailure { err ->
-                                    streamError = err.message ?: "Link inválido."
+                                val effectiveServer = serverUrlDraft.ifBlank { cloudServerUrl }
+                                val srvCheck = CloudClipperClient.normalizeServerUrl(effectiveServer)
+                                if (srvCheck.isFailure) {
+                                    showServerConfig = true
+                                    linkError = srvCheck.exceptionOrNull()?.message
+                                    return@Button
                                 }
+                                val urlCheck = CloudClipperClient.validateSourcePageUrl(linkUrlText)
+                                if (urlCheck.isFailure) {
+                                    linkError = urlCheck.exceptionOrNull()?.message
+                                    return@Button
+                                }
+                                val timeCheck = CloudClipperClient.parseStartTimeToSeconds(startTimeText)
+                                if (timeCheck.isFailure) {
+                                    linkError = timeCheck.exceptionOrNull()?.message
+                                    return@Button
+                                }
+                                linkError = null
+                                onImportCloudTrim(
+                                    urlCheck.getOrThrow(),
+                                    startTimeText,
+                                    trimDurationSec,
+                                    linkTitleText.trim().ifBlank { null }
+                                )
+                            } else {
+                                MediaProbe.validateStreamUrl(linkUrlText)
+                                    .onSuccess { validUrl ->
+                                        linkError = null
+                                        onImportStreamUrl(validUrl, linkTitleText.trim().ifBlank { null })
+                                    }
+                                    .onFailure { err ->
+                                        linkError = err.message ?: "Link inválido."
+                                    }
+                            }
                         },
                         colors = ButtonDefaults.buttonColors(
                             containerColor = VnixEmerald,
-                            contentColor = androidx.compose.ui.graphics.Color(0xFF03140E)
+                            contentColor = Color(0xFF03140E)
                         ),
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("import_stream_url_button")
                     ) {
-                        Icon(Icons.Filled.Link, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Icon(
+                            imageVector = if (useCloudTrimmer) Icons.Filled.CloudDownload else Icons.Filled.Link,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
                         Spacer(Modifier.width(8.dp))
-                        Text("Puxar Stream e Abrir Editor")
+                        Text(
+                            if (useCloudTrimmer) "Cortar Só o Trecho e Abrir Editor"
+                            else "Puxar Stream e Abrir Editor"
+                        )
                     }
                 }
             }

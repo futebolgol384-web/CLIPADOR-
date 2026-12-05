@@ -36,6 +36,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -83,6 +84,7 @@ fun ExportsAndSettingsScreen(
     onSaveToGallery: (ExportEntity) -> Unit,
     onDeleteExport: (ExportEntity) -> Unit,
     onUpdateSettings: (StudioSettings) -> Unit,
+    onTestCloudServer: (String) -> Unit,
     onCleanupCache: () -> Unit,
     previewExportExternal: ExportEntity?,
     onSetPreviewExport: (ExportEntity?) -> Unit
@@ -331,6 +333,53 @@ fun ExportsAndSettingsScreen(
                             checked = uiState.settings.autoSaveGallery,
                             onCheckedChange = { onUpdateSettings(uiState.settings.copy(autoSaveGallery = it)) }
                         )
+                    }
+
+                    var serverUrlDraft by remember(uiState.settings.cloudServerUrl) {
+                        mutableStateOf(uiState.settings.cloudServerUrl)
+                    }
+                    var serverTokenDraft by remember(uiState.settings.cloudServerToken) {
+                        mutableStateOf(uiState.settings.cloudServerToken)
+                    }
+                    Text("Servidor Nuvem (Cortar Lives Pesadas)", style = MaterialTheme.typography.titleSmall)
+                    OutlinedTextField(
+                        value = serverUrlDraft,
+                        onValueChange = { serverUrlDraft = it },
+                        label = { Text("URL do Servidor (Render / Koyeb)") },
+                        placeholder = { Text("https://vnix-cloud-clipper.onrender.com") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = serverTokenDraft,
+                        onValueChange = { serverTokenDraft = it },
+                        label = { Text("Token de acesso (opcional)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = { onTestCloudServer(serverUrlDraft) },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Testar")
+                        }
+                        Button(
+                            onClick = {
+                                onUpdateSettings(
+                                    uiState.settings.copy(
+                                        cloudServerUrl = serverUrlDraft.trim().trimEnd('/'),
+                                        cloudServerToken = serverTokenDraft.trim()
+                                    )
+                                )
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Salvar Servidor")
+                        }
                     }
 
                     OutlinedButton(
