@@ -271,12 +271,14 @@ fun AnalysisScreen(
                     style = MaterialTheme.typography.titleLarge
                 )
                 if (activeVideo != null && videoClips.isNotEmpty()) {
+                    val anySelected = videoClips.any { it.selected }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedButton(
-                            onClick = { onSelectAllClips(activeVideo.id, true) },
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                            onClick = { onSelectAllClips(activeVideo.id, !anySelected) },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            modifier = Modifier.testTag("analysis_toggle_all_clips_button")
                         ) {
-                            Text("Marcar Todos")
+                            Text(if (anySelected) "Desmarcar Todos" else "Marcar Todos")
                         }
                         Button(
                             onClick = onGoToExports,

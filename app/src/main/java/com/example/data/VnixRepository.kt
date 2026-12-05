@@ -28,6 +28,9 @@ class VnixRepository(
     suspend fun setSelectedForVideo(videoId: String, selected: Boolean) =
         db.clipDao().setSelectedForVideo(videoId, selected)
 
+    suspend fun setSelectedForAll(selected: Boolean) =
+        db.clipDao().setSelectedForAll(selected)
+
     suspend fun getExport(id: String): ExportEntity? = db.exportDao().getById(id)
     suspend fun saveExport(export: ExportEntity) = db.exportDao().upsert(export)
     suspend fun deleteExport(id: String) = db.exportDao().deleteById(id)

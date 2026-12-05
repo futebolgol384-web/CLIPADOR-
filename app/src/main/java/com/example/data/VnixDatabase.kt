@@ -54,6 +54,9 @@ interface ClipDao {
 
     @Query("UPDATE clips SET selected = :selected WHERE videoId = :videoId")
     suspend fun setSelectedForVideo(videoId: String, selected: Boolean)
+
+    @Query("UPDATE clips SET selected = :selected")
+    suspend fun setSelectedForAll(selected: Boolean)
 }
 
 @Dao

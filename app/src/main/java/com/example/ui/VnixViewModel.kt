@@ -16,7 +16,6 @@ import com.example.data.VnixDatabase
 import com.example.data.VnixRepository
 import com.example.engine.MotionTracker
 import com.example.engine.SignalAnalyzer
-import com.example.media.CloudClipperClient
 import com.example.media.MediaProbe
 import com.example.media.VideoExporter
 import com.example.model.AnalysisResultData
@@ -255,93 +254,11 @@ class VnixViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun importCloudTrimClip(
-        sourceUrl: String,
-        startTimeRaw: String,
-        durationSec: Int,
-        customTitle: String? = null
-    ) {
-        val currentSettings = uiState.value.settings
-        val serverUrl = CloudClipperClient.normalizeServerUrl(currentSettings.cloudServerUrl).getOrElse { err ->
-            emitToast(err.message ?: "Configure a URL do servidor nuvem primeiro.", isError = true)
-            return
-        }
-        val validUrl = CloudClipperClient.validateSourcePageUrl(sourceUrl).getOrElse { err ->
-            emitToast(err.message ?: "Link da live inválido.", isError = true)
-            return
-        }
-        CloudClipperClient.parseStartTimeToSeconds(startTimeRaw).getOrElse { err ->
-            emitToast(err.message ?: "Tempo inicial inválido.", isError = true)
-            return
-        }
-
-        enqueueJob(JobKind.IMPORT, "Cortar trecho na nuvem") { jobId ->
-            val downloaded = CloudClipperClient.trimAndDownloadClip(
-                context = getApplication(),
-                serverUrl = serverUrl,
-                apiToken = currentSettings.cloudServerToken,
-                sourceUrl = validUrl,
-                startTimeRaw = startTimeRaw,
-                durationSec = durationSec,
-                onProgress = { pct, msg -> updateJob(jobId, progress = pct, message = msg) }
-            )
-            val resolvedTitle = customTitle?.trim()?.takeIf { it.isNotBlank() } ?: downloaded.title
-            val video = MediaProbe.probeAndCreateVideo(
-                context = getApplication(),
-                uri = Uri.fromFile(downloaded.file),
-                source = "cloud-clip",
-                customTitle = resolvedTitle
-            )
-            repository.saveVideo(video)
-            activeVideoIdFlow.value = video.id
-            activeClipIdFlow.value = null
-            activeTrackFlow.value = emptyList()
-            emitToast("Trecho \"${video.name}\" pronto no Editor!")
-            _events.tryEmit(StudioEvent.NavigateToTab(com.example.ui.navigation.EditorRoute))
-        }
-    }
-
-    fun saveCloudServerSettings(serverUrl: String, token: String) {
-        viewModelScope.launch {
-            val cleaned = serverUrl.trim().trimEnd('/')
-            if (cleaned.isNotBlank()) {
-                val err = CloudClipperClient.normalizeServerUrl(cleaned).exceptionOrNull()
-                if (err != null) {
-                    emitToast(err.message ?: "URL do servidor inválida.", isError = true)
-                    return@launch
-                }
-            }
-            val current = settingsRepository.getSettings()
-            settingsRepository.updateSettings(
-                current.copy(
-                    cloudServerUrl = cleaned,
-                    cloudServerToken = token.trim()
-                )
-            )
-            emitToast("Servidor nuvem salvo!")
-        }
-    }
-
-    fun testCloudServerConnection(serverUrl: String) {
-        viewModelScope.launch {
-            emitToast("Testando conexão com o servidor...")
-            CloudClipperClient.checkHealth(serverUrl)
-                .onSuccess { msg -> emitToast(msg) }
-                .onFailure { err -> emitToast("Falha ao conectar: ${err.message}", isError = true) }
-        }
-    }
-
     fun deleteVideo(videoId: String) {
         viewModelScope.launch(Dispatchers.IO) {
             val v = repository.getVideo(videoId)
             repository.deleteVideo(videoId)
             v?.thumbPath?.let { path -> File(path).delete() }
-            if (v?.source == "cloud-clip") {
-                val uri = runCatching { Uri.parse(v.uriString) }.getOrNull()
-                if (uri?.scheme == "file" && !uri.path.isNullOrBlank()) {
-                    runCatching { File(uri.path!!).delete() }
-                }
-            }
             if (activeVideoIdFlow.value == videoId) {
                 activeVideoIdFlow.value = null
                 activeClipIdFlow.value = null
@@ -549,6 +466,12 @@ class VnixViewModel(application: Application) : AndroidViewModel(application) {
     fun selectAllClipsForVideo(videoId: String, selected: Boolean) {
         viewModelScope.launch(Dispatchers.IO) {
             repository.setSelectedForVideo(videoId, selected)
+        }
+    }
+
+    fun setAllClipsSelected(selected: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            repository.setSelectedForAll(selected)
         }
     }
 

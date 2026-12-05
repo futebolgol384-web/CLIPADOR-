@@ -270,23 +270,12 @@ fun VnixStudioApp(viewModel: VnixViewModel) {
 
                             composable<ImportRoute> {
                                 ImportScreen(
-                                    cloudServerUrl = uiState.settings.cloudServerUrl,
-                                    cloudServerToken = uiState.settings.cloudServerToken,
-                                    onSaveCloudSettings = { url, token ->
-                                        viewModel.saveCloudServerSettings(url, token)
-                                    },
-                                    onTestCloudServer = { url ->
-                                        viewModel.testCloudServerConnection(url)
-                                    },
                                     onPickMediaUri = { uri, source, persist ->
                                         viewModel.importVideoUri(uri, source, persist)
                                         navigateToTab(DashboardRoute)
                                     },
                                     onImportStreamUrl = { url, title ->
                                         viewModel.importStreamUrl(url, title)
-                                    },
-                                    onImportCloudTrim = { url, startTime, durationSec, title ->
-                                        viewModel.importCloudTrimClip(url, startTime, durationSec, title)
                                     }
                                 )
                             }
@@ -341,10 +330,15 @@ fun VnixStudioApp(viewModel: VnixViewModel) {
                                     onExportBatch = { preset, resOverride, saveToGallery ->
                                         viewModel.exportSelectedBatch(preset, resOverride, saveToGallery)
                                     },
+                                    onToggleClipSelected = { clipId, checked ->
+                                        viewModel.toggleClipSelected(clipId, checked)
+                                    },
+                                    onSetAllClipsSelected = { selected ->
+                                        viewModel.setAllClipsSelected(selected)
+                                    },
                                     onSaveToGallery = { exp -> viewModel.saveExportToGallery(exp) },
                                     onDeleteExport = { exp -> viewModel.deleteExport(exp) },
                                     onUpdateSettings = { s -> viewModel.updateSettings(s) },
-                                    onTestCloudServer = { url -> viewModel.testCloudServerConnection(url) },
                                     onCleanupCache = { viewModel.cleanupTempCache() },
                                     previewExportExternal = previewExport,
                                     onSetPreviewExport = { exp -> previewExport = exp }

@@ -185,7 +185,7 @@ object SignalAnalyzer {
                 sceneActivity = cand.indicators.sceneActivity,
                 maxPeakDb = cand.indicators.maxPeakDb,
                 reason = cand.reason,
-                selected = true,
+                selected = false,
                 resolution = settings.defaultResolution.id,
                 autoFollow = true,
                 zoom = 1.0f,

@@ -31,12 +31,12 @@ import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -81,10 +81,11 @@ import java.io.File
 fun ExportsAndSettingsScreen(
     uiState: VnixUiState,
     onExportBatch: (ExportPreset, VideoResolution?, Boolean) -> Unit,
+    onToggleClipSelected: (String, Boolean) -> Unit,
+    onSetAllClipsSelected: (Boolean) -> Unit,
     onSaveToGallery: (ExportEntity) -> Unit,
     onDeleteExport: (ExportEntity) -> Unit,
     onUpdateSettings: (StudioSettings) -> Unit,
-    onTestCloudServer: (String) -> Unit,
     onCleanupCache: () -> Unit,
     previewExportExternal: ExportEntity?,
     onSetPreviewExport: (ExportEntity?) -> Unit
@@ -163,6 +164,72 @@ fun ExportsAndSettingsScreen(
                     ) {
                         Text("Salvar cópia na Galeria (Filmes)", style = MaterialTheme.typography.bodyMedium)
                         Switch(checked = saveToGallery, onCheckedChange = { saveToGallery = it })
+                    }
+
+                    if (uiState.clips.isNotEmpty()) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(VnixBg)
+                                .border(1.dp, VnixBorder, RoundedCornerShape(12.dp))
+                                .padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Escolher Clipes (${selectedClips.size}/${uiState.clips.size})",
+                                    style = MaterialTheme.typography.titleSmall
+                                )
+                                val anySelected = selectedClips.isNotEmpty()
+                                OutlinedButton(
+                                    onClick = { onSetAllClipsSelected(!anySelected) },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                                    modifier = Modifier.testTag("export_toggle_all_clips_button")
+                                ) {
+                                    Text(if (anySelected) "Desmarcar Todos" else "Marcar Todos")
+                                }
+                            }
+
+                            uiState.clips.forEach { clip ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(VnixCard)
+                                        .padding(end = 8.dp, top = 2.dp, bottom = 2.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Checkbox(
+                                        checked = clip.selected,
+                                        onCheckedChange = { checked -> onToggleClipSelected(clip.id, checked) },
+                                        modifier = Modifier.testTag("export_clip_checkbox_${clip.id}")
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = clip.title,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = "${formatDurationSec(clip.startSec)} - ${formatDurationSec(clip.endSec)} (${"%.1f".format(clip.durationSec)}s)",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    MetricChip(
+                                        label = if (clip.origin == "auto") "Análise" else "Manual",
+                                        accentColor = if (clip.origin == "auto") VnixEmerald else VnixPrimary
+                                    )
+                                }
+                            }
+                        }
                     }
 
                     Button(
@@ -335,53 +402,6 @@ fun ExportsAndSettingsScreen(
                         )
                     }
 
-                    var serverUrlDraft by remember(uiState.settings.cloudServerUrl) {
-                        mutableStateOf(uiState.settings.cloudServerUrl)
-                    }
-                    var serverTokenDraft by remember(uiState.settings.cloudServerToken) {
-                        mutableStateOf(uiState.settings.cloudServerToken)
-                    }
-                    Text("Servidor Nuvem (Cortar Lives Pesadas)", style = MaterialTheme.typography.titleSmall)
-                    OutlinedTextField(
-                        value = serverUrlDraft,
-                        onValueChange = { serverUrlDraft = it },
-                        label = { Text("URL do Servidor (Render / Koyeb)") },
-                        placeholder = { Text("https://vnix-cloud-clipper.onrender.com") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    OutlinedTextField(
-                        value = serverTokenDraft,
-                        onValueChange = { serverTokenDraft = it },
-                        label = { Text("Token de acesso (opcional)") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        OutlinedButton(
-                            onClick = { onTestCloudServer(serverUrlDraft) },
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Text("Testar")
-                        }
-                        Button(
-                            onClick = {
-                                onUpdateSettings(
-                                    uiState.settings.copy(
-                                        cloudServerUrl = serverUrlDraft.trim().trimEnd('/'),
-                                        cloudServerToken = serverTokenDraft.trim()
-                                    )
-                                )
-                            },
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Text("Salvar Servidor")
-                        }
-                    }
-
                     OutlinedButton(
                         onClick = onCleanupCache,
                         modifier = Modifier.fillMaxWidth()
@@ -406,7 +426,7 @@ fun ExportsAndSettingsScreen(
                                     appendLine("Sistema: ${caps.androidVersion} (${caps.abi})")
                                     appendLine("RAM livre estimada: ${caps.availableMemoryMb} MB")
                                     appendLine("Codecs H.264 / AAC: ${if (caps.hasAvcEncoder) "OK" else "N/D"} / ${if (caps.hasAacEncoder) "OK" else "N/D"}")
-                                    append("Zero Whisper / Nuvem: VERIFICADO")
+                                    append("Processamento 100% local (Zero nuvem): VERIFICADO")
                                 },
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
