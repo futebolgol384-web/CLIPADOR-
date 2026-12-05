@@ -310,15 +310,24 @@ fun VnixStudioApp(viewModel: VnixViewModel) {
                                     onRecalculateTrack = { vidId, s, e ->
                                         viewModel.recalculateMotionTrack(vidId, s, e)
                                     },
-                                    onSaveClip = { clipId, vidId, title, s, e, res, autoFollow, zoom, ox, oy, layoutMode, splitLayout ->
+                                    onDetectSpeechSlots = { vidId, s, e, cb ->
+                                        viewModel.detectCaptionSpeechSlots(vidId, s, e, cb)
+                                    },
+                                    onAutoSyncScript = { vidId, s, e, txt, maxW, cb ->
+                                        viewModel.autoSyncCaptionScript(vidId, s, e, txt, maxW, cb)
+                                    },
+                                    onGenerateAiOrSampleCaptions = { dur, cb ->
+                                        viewModel.generateAiOrSampleCaptions(dur, cb)
+                                    },
+                                    onSaveClip = { clipId, vidId, title, s, e, res, autoFollow, zoom, ox, oy, layoutMode, splitLayout, caps, capStyle ->
                                         viewModel.saveClipAndNotify(
-                                            clipId, vidId, title, s, e, res, autoFollow, zoom, ox, oy, layoutMode, splitLayout
+                                            clipId, vidId, title, s, e, res, autoFollow, zoom, ox, oy, layoutMode, splitLayout, caps, capStyle
                                         )
                                     },
                                     onDeleteClip = { clipId -> viewModel.deleteClip(clipId) },
-                                    onExportSingle = { clipId, vidId, title, s, e, res, autoFollow, zoom, ox, oy, layoutMode, splitLayout, preset ->
+                                    onExportSingle = { clipId, vidId, title, s, e, res, autoFollow, zoom, ox, oy, layoutMode, splitLayout, caps, capStyle, preset ->
                                         viewModel.exportSingleFromEditor(
-                                            clipId, vidId, title, s, e, res, autoFollow, zoom, ox, oy, layoutMode, splitLayout, preset
+                                            clipId, vidId, title, s, e, res, autoFollow, zoom, ox, oy, layoutMode, splitLayout, caps, capStyle, preset
                                         )
                                     }
                                 )

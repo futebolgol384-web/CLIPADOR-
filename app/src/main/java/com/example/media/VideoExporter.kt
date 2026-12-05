@@ -16,6 +16,7 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.effect.MatrixTransformation
+import androidx.media3.effect.OverlayEffect
 import androidx.media3.effect.Presentation
 import androidx.media3.transformer.Composition
 import androidx.media3.transformer.DefaultEncoderFactory
@@ -30,6 +31,8 @@ import com.example.data.ClipEntity
 import com.example.data.ExportEntity
 import com.example.data.VideoEntity
 import com.example.engine.MotionTracker
+import com.example.model.CaptionSegment
+import com.example.model.CaptionStyle
 import com.example.model.EncodeQualityPreset
 import com.example.model.ExportPreset
 import com.example.model.SplitLayout
@@ -128,6 +131,31 @@ object VideoExporter {
             listOf(panZoomTransformation, presentationEffect)
         }
 
+        val captions = clip.captionsJson
+            ?.takeIf { it.isNotBlank() }
+            ?.let { raw -> runCatching { splitJson.decodeFromString<List<CaptionSegment>>(raw) }.getOrNull() }
+            .orEmpty()
+        val captionStyle = clip.captionStyleJson
+            ?.takeIf { it.isNotBlank() }
+            ?.let { raw -> runCatching { splitJson.decodeFromString<CaptionStyle>(raw) }.getOrNull() }
+            ?: CaptionStyle()
+
+        val allVideoEffects: List<Effect> = if (captionStyle.enabled && captions.isNotEmpty()) {
+            videoEffects + OverlayEffect(
+                listOf(
+                    CaptionBitmapOverlay(
+                        context = context,
+                        segments = captions,
+                        rawStyle = captionStyle,
+                        outputWidth = outW,
+                        outputHeight = outH
+                    )
+                )
+            )
+        } else {
+            videoEffects
+        }
+
         val mediaItem = MediaProbe.buildMediaItem(
             uri = Uri.parse(video.uriString),
             startMs = startMs,
@@ -135,7 +163,7 @@ object VideoExporter {
         )
 
         val editedBuilder = EditedMediaItem.Builder(mediaItem)
-            .setEffects(Effects(emptyList(), videoEffects))
+            .setEffects(Effects(emptyList(), allVideoEffects))
         if (video.fps > 31f && (preset == ExportPreset.REELS || preset == ExportPreset.TIKTOK)) {
             editedBuilder.setFrameRate(preset.maxFps)
         }

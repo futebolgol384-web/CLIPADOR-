@@ -65,6 +65,8 @@ data class ClipEntity(
     val keyframesJson: String? = null,
     val layoutMode: String = "normal",
     val splitJson: String? = null,
+    val captionsJson: String? = null,
+    val captionStyleJson: String? = null,
     val createdAt: Long = System.currentTimeMillis()
 ) {
     val durationSec: Float get() = (endSec - startSec).coerceAtLeast(0.5f)

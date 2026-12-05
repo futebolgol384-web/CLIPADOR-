@@ -1,6 +1,8 @@
 package com.example.data
 
 import com.example.model.AnalysisResultData
+import com.example.model.CaptionSegment
+import com.example.model.CaptionStyle
 import com.example.model.SplitLayout
 import com.example.model.TrackKeyframe
 import kotlinx.coroutines.flow.Flow
@@ -54,5 +56,19 @@ class VnixRepository(
     fun decodeSplitLayout(raw: String?): SplitLayout {
         if (raw.isNullOrBlank()) return SplitLayout()
         return runCatching { json.decodeFromString<SplitLayout>(raw) }.getOrDefault(SplitLayout())
+    }
+
+    fun encodeCaptions(captions: List<CaptionSegment>): String = json.encodeToString(captions)
+
+    fun decodeCaptions(raw: String?): List<CaptionSegment> {
+        if (raw.isNullOrBlank()) return emptyList()
+        return runCatching { json.decodeFromString<List<CaptionSegment>>(raw) }.getOrDefault(emptyList())
+    }
+
+    fun encodeCaptionStyle(style: CaptionStyle): String = json.encodeToString(style)
+
+    fun decodeCaptionStyle(raw: String?): CaptionStyle {
+        if (raw.isNullOrBlank()) return CaptionStyle()
+        return runCatching { json.decodeFromString<CaptionStyle>(raw) }.getOrDefault(CaptionStyle())
     }
 }

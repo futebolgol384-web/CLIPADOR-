@@ -14,11 +14,18 @@ import com.example.data.SettingsRepository
 import com.example.data.VideoEntity
 import com.example.data.VnixDatabase
 import com.example.data.VnixRepository
+import com.example.engine.CaptionAiGenerator
+import com.example.engine.CaptionAiResult
+import com.example.engine.CaptionTools
 import com.example.engine.MotionTracker
+import com.example.engine.PlaceholderCaptionAiGenerator
 import com.example.engine.SignalAnalyzer
 import com.example.media.MediaProbe
 import com.example.media.VideoExporter
 import com.example.model.AnalysisResultData
+import com.example.model.CaptionSegment
+import com.example.model.CaptionStyle
+import com.example.model.CaptionStyleHelper
 import com.example.model.DeviceCapabilities
 import com.example.model.ExportPreset
 import com.example.model.JobKind
@@ -87,11 +94,12 @@ class VnixViewModel(application: Application) : AndroidViewModel(application) {
         VnixDatabase::class.java,
         "vnix_clipador.db"
     )
-        .addMigrations(VnixDatabase.MIGRATION_1_2)
+        .addMigrations(VnixDatabase.MIGRATION_1_2, VnixDatabase.MIGRATION_2_3)
         .build()
 
     private val repository = VnixRepository(db)
     private val settingsRepository = SettingsRepository(application)
+    private val captionAiGenerator: CaptionAiGenerator = PlaceholderCaptionAiGenerator()
 
     private val activeVideoIdFlow = MutableStateFlow<String?>(null)
     private val activeClipIdFlow = MutableStateFlow<String?>(null)
@@ -342,6 +350,90 @@ class VnixViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun detectCaptionSpeechSlots(
+        videoId: String,
+        startSec: Float,
+        endSec: Float,
+        onResult: (List<CaptionSegment>) -> Unit
+    ) {
+        val video = uiState.value.videos.firstOrNull { it.id == videoId } ?: return
+        viewModelScope.launch {
+            isTrackingFlow.value = true
+            try {
+                val clipDur = (endSec - startSec).coerceAtLeast(0.5f)
+                val windows = CaptionTools.detectSpeechWindowsLocal(
+                    context = getApplication(),
+                    uri = Uri.parse(video.uriString),
+                    clipStartSec = startSec,
+                    clipEndSec = endSec,
+                    silenceDb = uiState.value.settings.silenceDb
+                )
+                val slots = CaptionTools.buildSpeechSlots(windows, clipDur)
+                onResult(slots)
+                emitToast(
+                    if (windows.isNotEmpty()) "${slots.size} falas detectadas no áudio!"
+                    else "Criados ${slots.size} tempos automáticos para você editar."
+                )
+            } catch (t: Throwable) {
+                emitToast("Erro ao detectar falas: ${t.message}", isError = true)
+            } finally {
+                isTrackingFlow.value = false
+            }
+        }
+    }
+
+    fun autoSyncCaptionScript(
+        videoId: String,
+        startSec: Float,
+        endSec: Float,
+        rawText: String,
+        maxWordsPerChunk: Int,
+        onResult: (List<CaptionSegment>) -> Unit
+    ) {
+        val video = uiState.value.videos.firstOrNull { it.id == videoId } ?: return
+        viewModelScope.launch {
+            isTrackingFlow.value = true
+            try {
+                val clipDur = (endSec - startSec).coerceAtLeast(0.5f)
+                val srtSegments = CaptionTools.parseSrtOrVtt(rawText, startSec, endSec)
+                if (srtSegments.isNotEmpty()) {
+                    onResult(srtSegments)
+                    emitToast("${srtSegments.size} legendas .SRT importadas!")
+                } else {
+                    val windows = CaptionTools.detectSpeechWindowsLocal(
+                        context = getApplication(),
+                        uri = Uri.parse(video.uriString),
+                        clipStartSec = startSec,
+                        clipEndSec = endSec,
+                        silenceDb = uiState.value.settings.silenceDb
+                    )
+                    val chunks = CaptionTools.autoChunkTextToSegments(
+                        rawText = rawText,
+                        clipDurationSec = clipDur,
+                        speechWindows = windows,
+                        maxWordsPerChunk = maxWordsPerChunk
+                    )
+                    onResult(chunks)
+                    emitToast("Texto dividido e sincronizado em ${chunks.size} legendas!")
+                }
+            } catch (t: Throwable) {
+                emitToast("Erro ao sincronizar texto: ${t.message}", isError = true)
+            } finally {
+                isTrackingFlow.value = false
+            }
+        }
+    }
+
+    fun generateAiOrSampleCaptions(
+        clipDurationSec: Float,
+        onResult: (CaptionAiResult) -> Unit
+    ) {
+        viewModelScope.launch {
+            val result = captionAiGenerator.generateSampleOrAiCaptions(clipDurationSec)
+            onResult(result)
+        }
+    }
+
     suspend fun saveClip(
         clipId: String?,
         videoId: String,
@@ -355,7 +447,9 @@ class VnixViewModel(application: Application) : AndroidViewModel(application) {
         offsetX: Float,
         offsetY: Float,
         layoutMode: String = SplitLayoutHelper.MODE_NORMAL,
-        splitLayout: SplitLayout = SplitLayout()
+        splitLayout: SplitLayout = SplitLayout(),
+        captions: List<CaptionSegment> = emptyList(),
+        captionStyle: CaptionStyle = CaptionStyle()
     ): ClipEntity {
         val video = repository.getVideo(videoId) ?: throw IllegalStateException("Vídeo não encontrado.")
         val clampedStart = startSec.coerceIn(0f, (video.durationSec - 0.5f).coerceAtLeast(0f))
@@ -374,6 +468,13 @@ class VnixViewModel(application: Application) : AndroidViewModel(application) {
         } else {
             existing?.splitJson
         }
+        val clampedCaptions = CaptionStyleHelper.clampSegments(captions, (clampedEnd - clampedStart))
+        val captionsJson = if (clampedCaptions.isNotEmpty()) {
+            repository.encodeCaptions(clampedCaptions)
+        } else {
+            null
+        }
+        val captionStyleJson = repository.encodeCaptionStyle(CaptionStyleHelper.clampStyle(captionStyle))
 
         val clip = ClipEntity(
             id = existing?.id ?: "man_${videoId}_${UUID.randomUUID().toString().take(6)}",
@@ -399,6 +500,8 @@ class VnixViewModel(application: Application) : AndroidViewModel(application) {
             keyframesJson = keyframesJson,
             layoutMode = normalizedMode,
             splitJson = splitJson,
+            captionsJson = captionsJson,
+            captionStyleJson = captionStyleJson,
             createdAt = existing?.createdAt ?: System.currentTimeMillis()
         )
         repository.saveClip(clip)
@@ -418,7 +521,9 @@ class VnixViewModel(application: Application) : AndroidViewModel(application) {
         offsetX: Float,
         offsetY: Float,
         layoutMode: String = SplitLayoutHelper.MODE_NORMAL,
-        splitLayout: SplitLayout = SplitLayout()
+        splitLayout: SplitLayout = SplitLayout(),
+        captions: List<CaptionSegment> = emptyList(),
+        captionStyle: CaptionStyle = CaptionStyle()
     ) {
         viewModelScope.launch {
             runCatching {
@@ -435,7 +540,9 @@ class VnixViewModel(application: Application) : AndroidViewModel(application) {
                     offsetX = offsetX,
                     offsetY = offsetY,
                     layoutMode = layoutMode,
-                    splitLayout = splitLayout
+                    splitLayout = splitLayout,
+                    captions = captions,
+                    captionStyle = captionStyle
                 )
             }.onSuccess {
                 emitToast("Clipe salvo!")
@@ -489,6 +596,8 @@ class VnixViewModel(application: Application) : AndroidViewModel(application) {
         offsetY: Float,
         layoutMode: String = SplitLayoutHelper.MODE_NORMAL,
         splitLayout: SplitLayout = SplitLayout(),
+        captions: List<CaptionSegment> = emptyList(),
+        captionStyle: CaptionStyle = CaptionStyle(),
         preset: ExportPreset
     ) {
         viewModelScope.launch {
@@ -506,7 +615,9 @@ class VnixViewModel(application: Application) : AndroidViewModel(application) {
                     offsetX = offsetX,
                     offsetY = offsetY,
                     layoutMode = layoutMode,
-                    splitLayout = splitLayout
+                    splitLayout = splitLayout,
+                    captions = captions,
+                    captionStyle = captionStyle
                 )
             }.getOrElse {
                 emitToast(it.message ?: "Erro ao preparar clipe.", isError = true)

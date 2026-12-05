@@ -82,6 +82,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -98,14 +100,20 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
+import com.example.engine.CaptionAiResult
 import com.example.engine.MotionTracker
+import com.example.media.CaptionRenderer
 import com.example.media.MediaProbe
+import com.example.model.CaptionSegment
+import com.example.model.CaptionStyle
+import com.example.model.CaptionStyleHelper
 import com.example.model.ExportPreset
 import com.example.model.NormalizedCropRect
 import com.example.model.SplitLayout
 import com.example.model.SplitLayoutHelper
 import com.example.model.VideoResolution
 import com.example.ui.VnixUiState
+import com.example.ui.components.CaptionEditorSection
 import com.example.ui.components.MetricChip
 import com.example.ui.components.formatDurationSec
 import com.example.ui.theme.VnixBg
@@ -127,6 +135,9 @@ fun EditorScreen(
     onSelectVideo: (String) -> Unit,
     onSelectClip: (String?) -> Unit,
     onRecalculateTrack: (videoId: String, startSec: Float, endSec: Float) -> Unit,
+    onDetectSpeechSlots: (videoId: String, startSec: Float, endSec: Float, onResult: (List<CaptionSegment>) -> Unit) -> Unit,
+    onAutoSyncScript: (videoId: String, startSec: Float, endSec: Float, rawText: String, maxWords: Int, onResult: (List<CaptionSegment>) -> Unit) -> Unit,
+    onGenerateAiOrSampleCaptions: (clipDurationSec: Float, onResult: (CaptionAiResult) -> Unit) -> Unit,
     onSaveClip: (
         clipId: String?,
         videoId: String,
@@ -139,7 +150,9 @@ fun EditorScreen(
         offsetX: Float,
         offsetY: Float,
         layoutMode: String,
-        splitLayout: SplitLayout
+        splitLayout: SplitLayout,
+        captions: List<CaptionSegment>,
+        captionStyle: CaptionStyle
     ) -> Unit,
     onDeleteClip: (String) -> Unit,
     onExportSingle: (
@@ -155,6 +168,8 @@ fun EditorScreen(
         offsetY: Float,
         layoutMode: String,
         splitLayout: SplitLayout,
+        captions: List<CaptionSegment>,
+        captionStyle: CaptionStyle,
         preset: ExportPreset
     ) -> Unit
 ) {
@@ -215,6 +230,24 @@ fun EditorScreen(
         mutableStateOf(SplitLayoutHelper.clampLayout(initial))
     }
     var selectedSplitBox by remember { mutableStateOf("face") }
+    var captions by remember(activeClip?.id, activeVideo?.id) {
+        val initial = activeClip?.captionsJson
+            ?.takeIf { it.isNotBlank() }
+            ?.let { raw -> runCatching { splitJsonParser.decodeFromString<List<CaptionSegment>>(raw) }.getOrNull() }
+            ?: emptyList()
+        mutableStateOf(initial)
+    }
+    var captionStyle by remember(activeClip?.id, activeVideo?.id) {
+        val initial = activeClip?.captionStyleJson
+            ?.takeIf { it.isNotBlank() }
+            ?.let { raw -> runCatching { splitJsonParser.decodeFromString<CaptionStyle>(raw) }.getOrNull() }
+            ?: CaptionStyle()
+        mutableStateOf(CaptionStyleHelper.clampStyle(initial))
+    }
+    var aiCaptionNotice by remember(activeClip?.id, activeVideo?.id) { mutableStateOf<String?>(null) }
+    val captionTypeface = remember(captionStyle.fontId, captionStyle.bold) {
+        CaptionRenderer.loadTypeface(context, captionStyle.fontId, captionStyle.bold)
+    }
     var exportPreset by remember { mutableStateOf(ExportPreset.SHORTS) }
 
     var isPlaying by remember { mutableStateOf(false) }
@@ -743,7 +776,9 @@ fun EditorScreen(
                                             offsetX,
                                             offsetY,
                                             layoutMode,
-                                            clampedSplit
+                                            clampedSplit,
+                                            captions,
+                                            captionStyle
                                         )
                                     },
                                     modifier = Modifier
@@ -1094,6 +1129,20 @@ fun EditorScreen(
                                         size = Size(size.width, size.height - splitY.toFloat()),
                                         style = Stroke(width = 2f)
                                     )
+                                    val relSec = (currentTimeSec - startSec).coerceAtLeast(0f)
+                                    val capState = CaptionRenderer.resolveActiveState(captions, relSec, captionStyle)
+                                    if (capState != null) {
+                                        drawIntoCanvas { canvas ->
+                                            CaptionRenderer.drawCaptionOnCanvas(
+                                                canvas = canvas.nativeCanvas,
+                                                widthPx = size.width.roundToInt(),
+                                                heightPx = size.height.roundToInt(),
+                                                state = capState,
+                                                rawStyle = captionStyle,
+                                                typeface = captionTypeface
+                                            )
+                                        }
+                                    }
                                 }
                             } else {
                                 // Normal Mode: preserve exact existing interactive 9:16 preview & controls
@@ -1139,6 +1188,20 @@ fun EditorScreen(
                                         size = Size(size.width - 24f, size.height - 96f),
                                         style = Stroke(width = 1.5f)
                                     )
+                                    val relSec = (currentTimeSec - startSec).coerceAtLeast(0f)
+                                    val capState = CaptionRenderer.resolveActiveState(captions, relSec, captionStyle)
+                                    if (capState != null) {
+                                        drawIntoCanvas { canvas ->
+                                            CaptionRenderer.drawCaptionOnCanvas(
+                                                canvas = canvas.nativeCanvas,
+                                                widthPx = size.width.roundToInt(),
+                                                heightPx = size.height.roundToInt(),
+                                                state = capState,
+                                                rawStyle = captionStyle,
+                                                typeface = captionTypeface
+                                            )
+                                        }
+                                    }
                                 }
 
                                 Text(
@@ -1207,6 +1270,60 @@ fun EditorScreen(
                                 }
                             }
 
+                            CaptionEditorSection(
+                                captions = captions,
+                                captionStyle = captionStyle,
+                                clipDurationSec = (endSec - startSec).coerceAtLeast(0.5f),
+                                currentRelTimeSec = (currentTimeSec - startSec).coerceAtLeast(0f),
+                                isBusy = uiState.isTrackingMotion,
+                                aiNotice = aiCaptionNotice,
+                                onStyleChange = { captionStyle = it },
+                                onCaptionsChange = { captions = it },
+                                onDetectSpeechSlots = {
+                                    onDetectSpeechSlots(activeVideo.id, startSec, endSec) { slots ->
+                                        captions = slots
+                                        captionStyle = captionStyle.copy(enabled = true)
+                                    }
+                                },
+                                onAutoSyncScript = { rawText ->
+                                    onAutoSyncScript(
+                                        activeVideo.id,
+                                        startSec,
+                                        endSec,
+                                        rawText,
+                                        captionStyle.maxWordsPerChunk
+                                    ) { synced ->
+                                        captions = synced
+                                        captionStyle = captionStyle.copy(enabled = true)
+                                    }
+                                },
+                                onDictatedText = { spoken ->
+                                    onAutoSyncScript(
+                                        activeVideo.id,
+                                        startSec,
+                                        endSec,
+                                        spoken,
+                                        captionStyle.maxWordsPerChunk
+                                    ) { synced ->
+                                        captions = synced
+                                        captionStyle = captionStyle.copy(enabled = true)
+                                    }
+                                },
+                                onGenerateAiOrSample = {
+                                    val clipDur = (endSec - startSec).coerceAtLeast(0.5f)
+                                    onGenerateAiOrSampleCaptions(clipDur) { res ->
+                                        captions = res.segments
+                                        aiCaptionNotice = res.notice
+                                        captionStyle = captionStyle.copy(enabled = true)
+                                    }
+                                },
+                                onSeekToRelSec = { relSec ->
+                                    val target = (startSec + relSec).coerceIn(0f, activeVideo.durationSec)
+                                    exoPlayer.seekTo((target * 1000f).toLong())
+                                    currentTimeSec = target
+                                }
+                            )
+
                             Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                 Text("Resolução 9:16", style = MaterialTheme.typography.bodySmall)
                                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1266,6 +1383,8 @@ fun EditorScreen(
                                             offsetY,
                                             layoutMode,
                                             clampedSplit,
+                                            captions,
+                                            captionStyle,
                                             exportPreset
                                         )
                                     },

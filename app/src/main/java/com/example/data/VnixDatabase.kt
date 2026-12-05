@@ -76,7 +76,7 @@ interface ExportDao {
 
 @Database(
     entities = [VideoEntity::class, ClipEntity::class, ExportEntity::class],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class VnixDatabase : RoomDatabase() {
@@ -89,6 +89,13 @@ abstract class VnixDatabase : RoomDatabase() {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("ALTER TABLE clips ADD COLUMN layoutMode TEXT NOT NULL DEFAULT 'normal'")
                 db.execSQL("ALTER TABLE clips ADD COLUMN splitJson TEXT")
+            }
+        }
+
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE clips ADD COLUMN captionsJson TEXT")
+                db.execSQL("ALTER TABLE clips ADD COLUMN captionStyleJson TEXT")
             }
         }
     }

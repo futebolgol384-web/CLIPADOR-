@@ -1,8 +1,15 @@
 package com.example
 
+import com.example.engine.CaptionTools
 import com.example.engine.MotionTracker
 import com.example.engine.SignalAnalyzer
+import com.example.media.CaptionRenderer
 import com.example.media.MediaProbe
+import com.example.model.CaptionFontOption
+import com.example.model.CaptionPreset
+import com.example.model.CaptionSegment
+import com.example.model.CaptionStyle
+import com.example.model.CaptionStyleHelper
 import com.example.model.SceneEvent
 import com.example.model.SilenceInterval
 import com.example.model.SplitLayout
@@ -217,5 +224,60 @@ class VnixEngineUnitTest {
 
         assertEquals("Live CS2", MediaProbe.inferStreamDisplayName("https://cdn.example.com/live.m3u8", "Live CS2"))
         assertTrue(MediaProbe.inferStreamDisplayName("https://cdn.example.com/stream/live.m3u8", null).contains("live.m3u8"))
+    }
+
+    @Test
+    fun captionTools_parsesSrtAndAutoChunksScript() {
+        val srt = """
+            1
+            00:00:10,500 --> 00:00:12,500
+            Olha essa jogada
+
+            2
+            00:00:13,000 --> 00:00:15,500
+            Foi absurdo demais
+        """.trimIndent()
+        val parsed = CaptionTools.parseSrtOrVtt(srt, clipStartSec = 10f, clipEndSec = 20f)
+        assertEquals(2, parsed.size)
+        assertEquals(0.5f, parsed[0].startSec, 0.05f)
+        assertEquals(2.5f, parsed[0].endSec, 0.05f)
+        assertEquals("Olha essa jogada", parsed[0].text)
+        assertEquals(3.0f, parsed[1].startSec, 0.05f)
+
+        val chunked = CaptionTools.autoChunkTextToSegments(
+            rawText = "Um dois tres quatro cinco seis sete",
+            clipDurationSec = 10f,
+            speechWindows = listOf(1f to 4f, 5f to 9f),
+            maxWordsPerChunk = 3
+        )
+        assertEquals(3, chunked.size)
+        assertTrue(chunked.first().startSec >= 0.99f)
+        assertTrue(chunked.last().endSec <= 10.01f)
+    }
+
+    @Test
+    fun captionRenderer_resolvesKaraokeWordAndClampsStyle() {
+        val style = CaptionStyleHelper.clampStyle(
+            CaptionPreset.VIRAL_NEON.style.copy(fontSizeSp = 200f, positionY = 2f)
+        )
+        assertEquals(76f, style.fontSizeSp, 0.01f)
+        assertEquals(0.90f, style.positionY, 0.01f)
+        assertEquals(CaptionFontOption.MONTSERRAT.id, style.fontId)
+
+        val segs = listOf(
+            CaptionSegment("1", startSec = 1.0f, endSec = 4.0f, text = "Primeira Segunda Terceira")
+        )
+        assertEquals(null, CaptionRenderer.resolveActiveState(segs, 0.5f, style))
+        val early = CaptionRenderer.resolveActiveState(segs, 1.2f, style)
+        assertEquals(0, early?.activeWordIndex)
+        val mid = CaptionRenderer.resolveActiveState(segs, 2.5f, style)
+        assertEquals(1, mid?.activeWordIndex)
+        val late = CaptionRenderer.resolveActiveState(segs, 3.8f, style)
+        assertEquals(2, late?.activeWordIndex)
+
+        val json = Json { ignoreUnknownKeys = true }
+        val encoded = json.encodeToString(style)
+        val decoded = json.decodeFromString<CaptionStyle>(encoded)
+        assertEquals(style, decoded)
     }
 }
