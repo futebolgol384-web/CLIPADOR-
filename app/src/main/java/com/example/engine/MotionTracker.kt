@@ -142,9 +142,10 @@ object MotionTracker {
         val w = 80
         val h = 45
         val frameSize = w * h
-        // Keep sampling responsive on mobile devices (between 8 and 48 frames per clip)
-        val sampleCount = ceil(dur * 3.0f).toInt().coerceIn(8, 48)
+        // Keep sampling responsive on mobile devices (between 6 and 20 frames per clip)
+        val sampleCount = ceil(dur * 1.5f).toInt().coerceIn(6, 20)
         val stepSec = dur / sampleCount
+        val useClosestSync = dur > 15f
 
         val retriever = MediaMetadataRetriever()
         val points = ArrayList<TrackKeyframe>(sampleCount)
@@ -158,7 +159,7 @@ object MotionTracker {
                 coroutineContext.ensureActive()
                 val tRel = (idx * stepSec).coerceAtMost(dur)
                 val seekUs = ((startSec + tRel) * 1_000_000f).toLong().coerceAtLeast(0L)
-                val luma = extractLumaGrid(retriever, seekUs, w, h)
+                val luma = extractLumaGrid(retriever, seekUs, w, h, closestSync = useClosestSync)
                 if (luma == null) {
                     points.add(TrackKeyframe(tRel, lastFx, lastFy, 0f))
                     continue
@@ -254,12 +255,18 @@ object MotionTracker {
         retriever: MediaMetadataRetriever,
         timeUs: Long,
         w: Int,
-        h: Int
+        h: Int,
+        closestSync: Boolean = false
     ): IntArray? {
-        val rawBitmap: Bitmap? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-            retriever.getScaledFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST, w * 2, h * 2)
+        val option = if (closestSync) {
+            MediaMetadataRetriever.OPTION_CLOSEST_SYNC
         } else {
-            retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST)
+            MediaMetadataRetriever.OPTION_CLOSEST
+        }
+        val rawBitmap: Bitmap? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            retriever.getScaledFrameAtTime(timeUs, option, w * 2, h * 2)
+        } else {
+            retriever.getFrameAtTime(timeUs, option)
         }
         rawBitmap ?: return null
         val scaled = if (rawBitmap.width != w || rawBitmap.height != h) {

@@ -54,7 +54,7 @@ object SignalAnalyzer {
         targetDurationSec: Int,
         maxClips: Int,
         onProgress: (Int, String) -> Unit
-    ): FullAnalysisOutput = withContext(Dispatchers.Default) {
+    ): FullAnalysisOutput = withContext(Dispatchers.IO) {
         val dur = durationSec.coerceAtLeast(1.0f)
         val numBins = ceil(dur).toInt().coerceAtLeast(1)
 
@@ -245,72 +245,143 @@ object SignalAnalyzer {
             codec.start()
 
             val bufferInfo = MediaCodec.BufferInfo()
-            var sawInputEos = false
-            var sawOutputEos = false
-            var lastReportedPct = -1
+            val frameStride = 4
+            val invSampleRate = 1f / max(8000, sampleRate)
 
-            while (!sawOutputEos) {
-                coroutineContext.ensureActive()
+            fun accumulateOutputBuffer(outBuf: java.nio.ByteBuffer, size: Int, offset: Int, ptsUs: Long) {
+                if (size <= 0) return
+                outBuf.position(offset)
+                outBuf.limit(offset + size)
+                val shortBuf = outBuf.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+                val ptsSec = (ptsUs / 1_000_000f).coerceAtLeast(0f)
+                val totalFrames = shortBuf.remaining() / max(1, channelCount)
+                val ch = max(1, channelCount)
+                var f = 0
+                while (f < totalFrames) {
+                    var monoSample = 0f
+                    val baseIdx = f * ch
+                    for (c in 0 until ch) {
+                        monoSample += shortBuf.get(baseIdx + c) / 32768f
+                    }
+                    monoSample /= ch
+                    val tSec = ptsSec + f * invSampleRate
+                    val bin = tSec.toInt().coerceIn(0, numBins - 1)
+                    val sq = (monoSample * monoSample).toDouble()
+                    binSumSq[bin] += sq
+                    binCounts[bin]++
+                    val absVal = abs(monoSample)
+                    if (absVal > binPeak[bin]) binPeak[bin] = absVal
+                    f += frameStride
+                }
+            }
 
-                if (!sawInputEos) {
-                    val inIdx = codec.dequeueInputBuffer(10_000)
-                    if (inIdx >= 0) {
-                        val inBuf = codec.getInputBuffer(inIdx)
-                        val sampleSize = if (inBuf != null) extractor.readSampleData(inBuf, 0) else -1
-                        if (sampleSize < 0) {
-                            codec.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                            sawInputEos = true
-                        } else {
+            if (durationSec <= 180f) {
+                var sawInputEos = false
+                var sawOutputEos = false
+                var lastReportedPct = -1
+
+                while (!sawOutputEos) {
+                    coroutineContext.ensureActive()
+
+                    if (!sawInputEos) {
+                        val inIdx = codec.dequeueInputBuffer(5_000)
+                        if (inIdx >= 0) {
+                            val inBuf = codec.getInputBuffer(inIdx)
+                            val sampleSize = if (inBuf != null) extractor.readSampleData(inBuf, 0) else -1
+                            if (sampleSize < 0) {
+                                codec.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                                sawInputEos = true
+                            } else {
+                                val pts = extractor.sampleTime
+                                codec.queueInputBuffer(inIdx, 0, sampleSize, pts, 0)
+                                extractor.advance()
+                            }
+                        }
+                    }
+
+                    val outIdx = codec.dequeueOutputBuffer(bufferInfo, 5_000)
+                    if (outIdx >= 0) {
+                        if (bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) {
+                            sawOutputEos = true
+                        }
+                        val outBuf = codec.getOutputBuffer(outIdx)
+                        if (outBuf != null && bufferInfo.size > 0) {
+                            accumulateOutputBuffer(outBuf, bufferInfo.size, bufferInfo.offset, bufferInfo.presentationTimeUs)
+                            val ptsSec = (bufferInfo.presentationTimeUs / 1_000_000f).coerceAtLeast(0f)
+                            val pct = ((ptsSec / durationSec) * 100f).toInt().coerceIn(0, 100)
+                            if (pct >= lastReportedPct + 5) {
+                                lastReportedPct = pct
+                                onProgress(pct)
+                            }
+                        }
+                        codec.releaseOutputBuffer(outIdx, false)
+                    } else if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                        val newFmt = codec.outputFormat
+                        if (newFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                            sampleRate = newFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                        }
+                        if (newFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                            channelCount = newFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                        }
+                    }
+                }
+            } else {
+                // For long videos/lives (> 3 min), sample 45 evenly spaced 1.4s windows via seekTo instead of decoding hours of audio
+                val windowCount = 45
+                val scanSpan = (durationSec - 1.5f).coerceAtLeast(1f)
+                val stepSec = scanSpan / windowCount
+                for (wIdx in 0 until windowCount) {
+                    coroutineContext.ensureActive()
+                    val wStartSec = wIdx * stepSec
+                    val targetUs = (wStartSec * 1_000_000f).toLong().coerceAtLeast(0L)
+                    extractor.seekTo(targetUs, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+                    runCatching { codec.flush() }
+
+                    var windowBuffers = 0
+                    var idleIters = 0
+                    var loopCount = 0
+                    val windowEndSec = (wStartSec + 1.4f).coerceAtMost(durationSec)
+                    while (windowBuffers < 36 && idleIters < 40 && loopCount < 200) {
+                        coroutineContext.ensureActive()
+                        loopCount++
+                        val inIdx = codec.dequeueInputBuffer(3_000)
+                        if (inIdx >= 0) {
+                            idleIters = 0
+                            val inBuf = codec.getInputBuffer(inIdx)
+                            val sampleSize = if (inBuf != null) extractor.readSampleData(inBuf, 0) else -1
+                            if (sampleSize < 0) {
+                                break
+                            }
                             val pts = extractor.sampleTime
                             codec.queueInputBuffer(inIdx, 0, sampleSize, pts, 0)
                             extractor.advance()
                         }
-                    }
-                }
-
-                val outIdx = codec.dequeueOutputBuffer(bufferInfo, 10_000)
-                if (outIdx >= 0) {
-                    if (bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) {
-                        sawOutputEos = true
-                    }
-                    val outBuf = codec.getOutputBuffer(outIdx)
-                    if (outBuf != null && bufferInfo.size > 0) {
-                        outBuf.position(bufferInfo.offset)
-                        outBuf.limit(bufferInfo.offset + bufferInfo.size)
-                        val shortBuf = outBuf.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
-                        val ptsSec = (bufferInfo.presentationTimeUs / 1_000_000f).coerceAtLeast(0f)
-                        val totalFrames = shortBuf.remaining() / max(1, channelCount)
-                        var f = 0
-                        while (f < totalFrames) {
-                            var monoSample = 0f
-                            for (c in 0 until channelCount) {
-                                monoSample += shortBuf.get() / 32768f
+                        val outIdx = codec.dequeueOutputBuffer(bufferInfo, 3_000)
+                        if (outIdx >= 0) {
+                            idleIters = 0
+                            val outBuf = codec.getOutputBuffer(outIdx)
+                            if (outBuf != null && bufferInfo.size > 0) {
+                                accumulateOutputBuffer(outBuf, bufferInfo.size, bufferInfo.offset, bufferInfo.presentationTimeUs)
+                                windowBuffers++
                             }
-                            monoSample /= max(1, channelCount)
-                            val tSec = ptsSec + f.toFloat() / max(8000, sampleRate)
-                            val bin = tSec.toInt().coerceIn(0, numBins - 1)
-                            val sq = (monoSample * monoSample).toDouble()
-                            binSumSq[bin] += sq
-                            binCounts[bin]++
-                            val absVal = abs(monoSample)
-                            if (absVal > binPeak[bin]) binPeak[bin] = absVal
-                            f++
-                        }
-
-                        val pct = ((ptsSec / durationSec) * 100f).toInt().coerceIn(0, 100)
-                        if (pct >= lastReportedPct + 5) {
-                            lastReportedPct = pct
-                            onProgress(pct)
+                            codec.releaseOutputBuffer(outIdx, false)
+                            if (bufferInfo.presentationTimeUs / 1_000_000f >= windowEndSec) {
+                                break
+                            }
+                        } else if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                            val newFmt = codec.outputFormat
+                            if (newFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                                sampleRate = newFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                            }
+                            if (newFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                                channelCount = newFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                            }
+                        } else if (inIdx < 0) {
+                            idleIters++
                         }
                     }
-                    codec.releaseOutputBuffer(outIdx, false)
-                } else if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                    val newFmt = codec.outputFormat
-                    if (newFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
-                        sampleRate = newFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
-                    }
-                    if (newFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
-                        channelCount = newFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                    if (wIdx % 3 == 0 || wIdx == windowCount - 1) {
+                        onProgress(((wIdx + 1) * 100) / windowCount)
                     }
                 }
             }
@@ -321,17 +392,23 @@ object SignalAnalyzer {
             runCatching { extractor.release() }
         }
 
-        // Convert bin averages to dB and extract silence intervals
+        // Convert sampled bin averages to dB, interpolating any unsampled gap bins for long videos
         var silStart: Float? = null
+        var lastKnownRms = -60f
+        var lastKnownPeak = -60f
+        var hasAnySample = false
         for (b in 0 until numBins) {
             if (binCounts[b] > 0) {
                 val rms = sqrt(binSumSq[b] / binCounts[b]).toFloat().coerceAtLeast(1e-5f)
-                rmsOut[b] = (20f * log10(rms)).coerceIn(-90f, 0f)
+                lastKnownRms = (20f * log10(rms)).coerceIn(-90f, 0f)
                 val pk = binPeak[b].coerceAtLeast(1e-5f)
-                peakOut[b] = (20f * log10(pk)).coerceIn(-90f, 0f)
+                lastKnownPeak = (20f * log10(pk)).coerceIn(-90f, 0f)
+                hasAnySample = true
+                rmsOut[b] = lastKnownRms
+                peakOut[b] = lastKnownPeak
             } else {
-                rmsOut[b] = -60f
-                peakOut[b] = -60f
+                rmsOut[b] = if (hasAnySample) lastKnownRms else -60f
+                peakOut[b] = if (hasAnySample) lastKnownPeak else -60f
             }
 
             if (rmsOut[b] < silenceDb) {
@@ -364,7 +441,7 @@ object SignalAnalyzer {
         val w = 64
         val h = 36
         val frameSize = w * h
-        val sampleCount = ceil(durationSec * 2f).toInt().coerceIn(10, 110)
+        val sampleCount = ceil(durationSec).toInt().coerceIn(10, 40)
         val stepSec = durationSec / sampleCount
 
         val motionAccum = FloatArray(numBins)
@@ -377,7 +454,13 @@ object SignalAnalyzer {
             for (idx in 0 until sampleCount) {
                 coroutineContext.ensureActive()
                 val tSec = (idx * stepSec).coerceAtMost(durationSec - 0.05f).coerceAtLeast(0f)
-                val luma = MotionTracker.extractLumaGrid(retriever, (tSec * 1_000_000f).toLong(), w, h)
+                val luma = MotionTracker.extractLumaGrid(
+                    retriever = retriever,
+                    timeUs = (tSec * 1_000_000f).toLong(),
+                    w = w,
+                    h = h,
+                    closestSync = true
+                )
                 if (luma != null) {
                     if (prevLuma != null) {
                         var diffAcc = 0L
