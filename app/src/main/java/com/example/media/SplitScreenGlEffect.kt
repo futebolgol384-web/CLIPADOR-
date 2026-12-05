@@ -67,9 +67,9 @@ private class SplitScreenShaderProgram(
 
     override fun configure(inputWidth: Int, inputHeight: Int): Size {
         val outAspect = outputWidth.toFloat() / outputHeight.coerceAtLeast(1).toFloat()
-        val clamped = SplitLayoutHelper.clampLayout(layout, inputWidth, inputHeight, outAspect)
-        val fRect = SplitLayoutHelper.faceRect(clamped, inputWidth, inputHeight, outAspect)
-        val gRect = SplitLayoutHelper.gameRect(clamped, inputWidth, inputHeight, outAspect)
+        val clamped = SplitLayoutHelper.clampLayout(layout)
+        val fRect = SplitLayoutHelper.effectiveFaceSampleRect(clamped, inputWidth, inputHeight, outAspect)
+        val gRect = SplitLayoutHelper.effectiveGameSampleRect(clamped, inputWidth, inputHeight, outAspect)
 
         faceLeft = fRect.left
         faceTop = fRect.top

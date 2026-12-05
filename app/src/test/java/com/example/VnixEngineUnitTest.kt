@@ -118,56 +118,83 @@ class VnixEngineUnitTest {
     }
 
     @Test
-    fun splitLayout_locksAspectRatioAndClampsWithinFrame() {
+    fun splitLayout_clampsBoxesAndCoverCropMatchesStripAspect() {
         val srcW = 1920
         val srcH = 1080
         val outAspect = 9f / 16f
         val raw = SplitLayout(
             faceCx = 1.5f,
             faceCy = -0.5f,
-            faceW = 0.99f,
+            faceW = 0.30f,
+            faceH = 0.45f,
             gameCx = -0.3f,
             gameCy = 1.4f,
-            gameW = 0.99f,
-            faceRatio = 0.80f
+            gameW = 0.80f,
+            gameH = 0.70f,
+            faceRatio = 0.80f,
+            fitMode = SplitLayoutHelper.FIT_COVER
         )
 
-        val clamped = SplitLayoutHelper.clampLayout(raw, srcW, srcH, outAspect)
+        val clamped = SplitLayoutHelper.clampLayout(raw)
         assertEquals(0.55f, clamped.faceRatio, 0.0001f)
+        assertEquals(0.30f, clamped.faceW, 0.0001f)
+        assertEquals(0.45f, clamped.faceH, 0.0001f)
 
-        val fRect = SplitLayoutHelper.faceRect(clamped, srcW, srcH, outAspect)
-        val gRect = SplitLayoutHelper.gameRect(clamped, srcW, srcH, outAspect)
+        val rawFace = SplitLayoutHelper.faceRect(clamped)
+        val rawGame = SplitLayoutHelper.gameRect(clamped)
+        assertTrue(rawFace.left >= -0.0001f && rawFace.right <= 1.0001f)
+        assertTrue(rawFace.top >= -0.0001f && rawFace.bottom <= 1.0001f)
+        assertTrue(rawGame.left >= -0.0001f && rawGame.right <= 1.0001f)
+        assertTrue(rawGame.top >= -0.0001f && rawGame.bottom <= 1.0001f)
 
-        // Boxes stay strictly inside [0..1]
-        assertTrue(fRect.left >= -0.0001f && fRect.right <= 1.0001f)
-        assertTrue(fRect.top >= -0.0001f && fRect.bottom <= 1.0001f)
-        assertTrue(gRect.left >= -0.0001f && gRect.right <= 1.0001f)
-        assertTrue(gRect.top >= -0.0001f && gRect.bottom <= 1.0001f)
+        // Cover mode crops inside the user's free box so output strip has zero stretching
+        val fSample = SplitLayoutHelper.effectiveFaceSampleRect(clamped, srcW, srcH, outAspect)
+        val gSample = SplitLayoutHelper.effectiveGameSampleRect(clamped, srcW, srcH, outAspect)
 
-        // Pixel aspect ratio of each box matches its output strip aspect ratio (no stretching)
-        val faceBoxPixelAspect = (fRect.width * srcW) / (fRect.height * srcH)
+        val facePixelAspect = (fSample.width * srcW) / (fSample.height * srcH)
         val expectedFaceStripAspect = outAspect / clamped.faceRatio
-        assertEquals(expectedFaceStripAspect, faceBoxPixelAspect, 0.02f)
+        assertEquals(expectedFaceStripAspect, facePixelAspect, 0.02f)
 
-        val gameBoxPixelAspect = (gRect.width * srcW) / (gRect.height * srcH)
+        val gamePixelAspect = (gSample.width * srcW) / (gSample.height * srcH)
         val expectedGameStripAspect = outAspect / (1f - clamped.faceRatio)
-        assertEquals(expectedGameStripAspect, gameBoxPixelAspect, 0.02f)
+        assertEquals(expectedGameStripAspect, gamePixelAspect, 0.02f)
+
+        // Stretch mode preserves the exact raw box dimensions
+        val stretched = clamped.copy(fitMode = SplitLayoutHelper.FIT_STRETCH)
+        val fStretch = SplitLayoutHelper.effectiveFaceSampleRect(stretched, srcW, srcH, outAspect)
+        assertEquals(rawFace.width, fStretch.width, 0.0001f)
+        assertEquals(rawFace.height, fStretch.height, 0.0001f)
     }
 
     @Test
-    fun splitLayout_serializationRoundTripPreservesFields() {
+    fun splitLayout_defaultLayoutAndSerializationRoundTrip() {
         val json = Json { ignoreUnknownKeys = true }
+        val defaults = SplitLayoutHelper.defaultLayout(1920, 1080)
+        val fRect = SplitLayoutHelper.faceRect(defaults)
+        val gRect = SplitLayoutHelper.gameRect(defaults)
+        assertTrue(fRect.left >= 0f && fRect.right <= 1f && fRect.top >= 0f && fRect.bottom <= 1f)
+        assertTrue(gRect.left >= 0f && gRect.right <= 1f && gRect.top >= 0f && gRect.bottom <= 1f)
+
         val original = SplitLayout(
             faceCx = 0.82f,
             faceCy = 0.25f,
             faceW = 0.28f,
+            faceH = 0.34f,
             gameCx = 0.48f,
             gameCy = 0.52f,
             gameW = 0.46f,
-            faceRatio = 0.42f
+            gameH = 0.90f,
+            faceRatio = 0.42f,
+            fitMode = SplitLayoutHelper.FIT_STRETCH
         )
         val encoded = json.encodeToString(original)
         val decoded = json.decodeFromString<SplitLayout>(encoded)
         assertEquals(original, decoded)
+
+        // Legacy JSON missing faceH/gameH/fitMode deserializes safely using defaults
+        val legacyJson = """{"faceCx":0.2,"faceCy":0.2,"faceW":0.25,"gameCx":0.5,"gameCy":0.5,"gameW":0.6,"faceRatio":0.38}"""
+        val legacyDecoded = json.decodeFromString<SplitLayout>(legacyJson)
+        assertEquals(0.25f, legacyDecoded.faceW, 0.0001f)
+        assertEquals(SplitLayoutHelper.FIT_COVER, legacyDecoded.fitMode)
     }
 }

@@ -199,18 +199,19 @@ fun EditorScreen(
             }
         )
     }
+    var hasCustomSplit by remember(activeClip?.id, activeVideo?.id) {
+        mutableStateOf(!activeClip?.splitJson.isNullOrBlank())
+    }
     var splitLayout by remember(activeClip?.id, activeVideo?.id) {
         val initial = activeClip?.splitJson
             ?.takeIf { it.isNotBlank() }
             ?.let { raw -> runCatching { splitJsonParser.decodeFromString<SplitLayout>(raw) }.getOrNull() }
-            ?: SplitLayout()
-        mutableStateOf(
-            if (activeVideo != null) {
-                SplitLayoutHelper.clampLayout(initial, activeVideo.width, activeVideo.height)
+            ?: if (activeVideo != null) {
+                SplitLayoutHelper.defaultLayout(activeVideo.width, activeVideo.height)
             } else {
-                initial
+                SplitLayout()
             }
-        )
+        mutableStateOf(SplitLayoutHelper.clampLayout(initial))
     }
     var selectedSplitBox by remember { mutableStateOf("face") }
     var exportPreset by remember { mutableStateOf(ExportPreset.SHORTS) }
@@ -421,7 +422,7 @@ fun EditorScreen(
             }
         } else {
             val isSplitMode = layoutMode == SplitLayoutHelper.MODE_SPLIT
-            val clampedSplit = SplitLayoutHelper.clampLayout(splitLayout, activeVideo.width, activeVideo.height)
+            val clampedSplit = SplitLayoutHelper.clampLayout(splitLayout)
             val cropBox = MotionTracker.computeCropBox(activeVideo.width, activeVideo.height, zoom)
             val focusPair = if (!isSplitMode && autoFollow && uiState.activeTrack.isNotEmpty()) {
                 val (tfx, tfy) = MotionTracker.interpolateTrackAt(
@@ -474,8 +475,8 @@ fun EditorScreen(
                                             detectTapGestures { tapOffset ->
                                                 val nx = (tapOffset.x / size.width.toFloat().coerceAtLeast(1f)).coerceIn(0f, 1f)
                                                 val ny = (tapOffset.y / size.height.toFloat().coerceAtLeast(1f)).coerceIn(0f, 1f)
-                                                val fRect = SplitLayoutHelper.faceRect(splitLayout, activeVideo.width, activeVideo.height)
-                                                val gRect = SplitLayoutHelper.gameRect(splitLayout, activeVideo.width, activeVideo.height)
+                                                val fRect = SplitLayoutHelper.faceRect(splitLayout)
+                                                val gRect = SplitLayoutHelper.gameRect(splitLayout)
                                                 val inFace = nx in fRect.left..fRect.right && ny in fRect.top..fRect.bottom
                                                 val inGame = nx in gRect.left..gRect.right && ny in gRect.top..gRect.bottom
                                                 when {
@@ -501,20 +502,19 @@ fun EditorScreen(
                                                     cur.copy(
                                                         faceCx = cur.faceCx + dx,
                                                         faceCy = cur.faceCy + dy,
-                                                        faceW = cur.faceW * zoomChange
+                                                        faceW = cur.faceW * zoomChange,
+                                                        faceH = cur.faceH * zoomChange
                                                     )
                                                 } else {
                                                     cur.copy(
                                                         gameCx = cur.gameCx + dx,
                                                         gameCy = cur.gameCy + dy,
-                                                        gameW = cur.gameW * zoomChange
+                                                        gameW = cur.gameW * zoomChange,
+                                                        gameH = cur.gameH * zoomChange
                                                     )
                                                 }
-                                                splitLayout = SplitLayoutHelper.clampLayout(
-                                                    updated,
-                                                    activeVideo.width,
-                                                    activeVideo.height
-                                                )
+                                                hasCustomSplit = true
+                                                splitLayout = SplitLayoutHelper.clampLayout(updated)
                                             }
                                         }
                                     },
@@ -530,16 +530,8 @@ fun EditorScreen(
                                         .testTag(if (isSplitMode) "split_overlay_canvas" else "normal_overlay_canvas")
                                 ) {
                                     if (isSplitMode) {
-                                        val fRect = SplitLayoutHelper.faceRect(
-                                            clampedSplit,
-                                            activeVideo.width,
-                                            activeVideo.height
-                                        )
-                                        val gRect = SplitLayoutHelper.gameRect(
-                                            clampedSplit,
-                                            activeVideo.width,
-                                            activeVideo.height
-                                        )
+                                        val fRect = SplitLayoutHelper.faceRect(clampedSplit)
+                                        val gRect = SplitLayoutHelper.gameRect(clampedSplit)
                                         if (selectedSplitBox == "face") {
                                             drawSplitOverlayBox(
                                                 rect = gRect,
@@ -826,11 +818,15 @@ fun EditorScreen(
                                 OutlinedButton(
                                     onClick = {
                                         layoutMode = SplitLayoutHelper.MODE_SPLIT
-                                        splitLayout = SplitLayoutHelper.clampLayout(
-                                            splitLayout,
-                                            activeVideo.width,
-                                            activeVideo.height
-                                        )
+                                        if (!hasCustomSplit) {
+                                            splitLayout = SplitLayoutHelper.defaultLayout(
+                                                activeVideo.width,
+                                                activeVideo.height
+                                            )
+                                            hasCustomSplit = true
+                                        } else {
+                                            splitLayout = SplitLayoutHelper.clampLayout(splitLayout)
+                                        }
                                     },
                                     colors = if (isSplitMode) {
                                         ButtonDefaults.buttonColors(
@@ -851,22 +847,24 @@ fun EditorScreen(
                             }
 
                             if (isSplitMode) {
-                                // Select active box chip (Face = Blue, Game = Green)
+                                val editingFace = selectedSplitBox == "face"
+
+                                // Select active box chip (1 · Rosto / 2 · Jogo)
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
                                     FilterChip(
-                                        selected = selectedSplitBox == "face",
+                                        selected = editingFace,
                                         onClick = { selectedSplitBox = "face" },
-                                        label = { Text("Rosto (Azul)") },
+                                        label = { Text("1 · Rosto (azul)") },
                                         colors = FilterChipDefaults.filterChipColors(
                                             selectedContainerColor = VnixPrimary.copy(alpha = 0.28f),
                                             selectedLabelColor = Color.White
                                         ),
                                         border = FilterChipDefaults.filterChipBorder(
                                             enabled = true,
-                                            selected = selectedSplitBox == "face",
+                                            selected = editingFace,
                                             selectedBorderColor = VnixPrimary,
                                             borderColor = VnixBorder
                                         ),
@@ -875,16 +873,16 @@ fun EditorScreen(
                                             .testTag("chip_edit_face")
                                     )
                                     FilterChip(
-                                        selected = selectedSplitBox == "game",
+                                        selected = !editingFace,
                                         onClick = { selectedSplitBox = "game" },
-                                        label = { Text("Jogo (Verde)") },
+                                        label = { Text("2 · Jogo (verde)") },
                                         colors = FilterChipDefaults.filterChipColors(
                                             selectedContainerColor = VnixEmerald.copy(alpha = 0.28f),
                                             selectedLabelColor = Color.White
                                         ),
                                         border = FilterChipDefaults.filterChipBorder(
                                             enabled = true,
-                                            selected = selectedSplitBox == "game",
+                                            selected = !editingFace,
                                             selectedBorderColor = VnixEmerald,
                                             borderColor = VnixBorder
                                         ),
@@ -895,55 +893,69 @@ fun EditorScreen(
                                 }
 
                                 Text(
-                                    text = "Arraste a caixa selecionada sobre o vídeo ou use pinça com 2 dedos para redimensionar.",
+                                    text = if (editingFace) {
+                                        "Arraste a caixa azul para cima da webcam. Com dois dedos, aumente até pegar o rosto inteiro."
+                                    } else {
+                                        "Arraste a caixa verde para a parte do jogo. Com dois dedos, aumente ou diminua."
+                                    },
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
 
-                                // Box Size Slider & Face Height Ratio Slider
-                                val editingFace = selectedSplitBox == "face"
-                                val maxBoxW = SplitLayoutHelper.maxWidthForBox(
-                                    isFace = editingFace,
-                                    faceRatio = clampedSplit.faceRatio,
-                                    srcW = activeVideo.width,
-                                    srcH = activeVideo.height
-                                )
-                                val minBoxW = if (editingFace) 0.10f.coerceAtMost(maxBoxW) else 0.12f.coerceAtMost(maxBoxW)
-                                val currentBoxW = (if (editingFace) clampedSplit.faceW else clampedSplit.gameW)
-                                    .coerceIn(minBoxW, maxBoxW)
+                                // Free Width & Height sliders for active box + Face Height ratio slider
+                                val curBoxW = (if (editingFace) clampedSplit.faceW else clampedSplit.gameW).coerceIn(0.04f, 1f)
+                                val curBoxH = (if (editingFace) clampedSplit.faceH else clampedSplit.gameH).coerceIn(0.04f, 1f)
+                                val activeColor = if (editingFace) VnixPrimary else VnixEmerald
 
                                 Column(modifier = Modifier.fillMaxWidth()) {
                                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                        Text("Largura da caixa", style = MaterialTheme.typography.bodySmall)
                                         Text(
-                                            text = if (editingFace) "Tamanho da caixa (Rosto)" else "Tamanho da caixa (Jogo)",
-                                            style = MaterialTheme.typography.bodySmall
-                                        )
-                                        Text(
-                                            text = "${(currentBoxW * 100f).roundToInt()}%",
+                                            text = "${(curBoxW * 100f).roundToInt()}%",
                                             style = MaterialTheme.typography.labelMedium,
-                                            color = if (editingFace) VnixPrimary else VnixEmerald
+                                            color = activeColor
                                         )
                                     }
                                     Slider(
-                                        value = currentBoxW,
+                                        value = curBoxW,
                                         onValueChange = { newW ->
+                                            hasCustomSplit = true
                                             val updated = if (editingFace) {
                                                 clampedSplit.copy(faceW = newW)
                                             } else {
                                                 clampedSplit.copy(gameW = newW)
                                             }
-                                            splitLayout = SplitLayoutHelper.clampLayout(
-                                                updated,
-                                                activeVideo.width,
-                                                activeVideo.height
-                                            )
+                                            splitLayout = SplitLayoutHelper.clampLayout(updated)
                                         },
-                                        valueRange = minBoxW..maxBoxW.coerceAtLeast(minBoxW + 0.01f),
-                                        modifier = Modifier.testTag("split_box_size_slider")
+                                        valueRange = 0.04f..1.0f,
+                                        modifier = Modifier.testTag("split_box_width_slider")
                                     )
 
                                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                        Text("Altura do rosto", style = MaterialTheme.typography.bodySmall)
+                                        Text("Altura da caixa", style = MaterialTheme.typography.bodySmall)
+                                        Text(
+                                            text = "${(curBoxH * 100f).roundToInt()}%",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = activeColor
+                                        )
+                                    }
+                                    Slider(
+                                        value = curBoxH,
+                                        onValueChange = { newH ->
+                                            hasCustomSplit = true
+                                            val updated = if (editingFace) {
+                                                clampedSplit.copy(faceH = newH)
+                                            } else {
+                                                clampedSplit.copy(gameH = newH)
+                                            }
+                                            splitLayout = SplitLayoutHelper.clampLayout(updated)
+                                        },
+                                        valueRange = 0.04f..1.0f,
+                                        modifier = Modifier.testTag("split_box_height_slider")
+                                    )
+
+                                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                        Text("Altura do rosto no corte", style = MaterialTheme.typography.bodySmall)
                                         Text(
                                             text = "${(clampedSplit.faceRatio * 100f).roundToInt()}%",
                                             style = MaterialTheme.typography.labelMedium,
@@ -953,10 +965,9 @@ fun EditorScreen(
                                     Slider(
                                         value = clampedSplit.faceRatio.coerceIn(0.25f, 0.55f),
                                         onValueChange = { newRatio ->
+                                            hasCustomSplit = true
                                             splitLayout = SplitLayoutHelper.clampLayout(
-                                                clampedSplit.copy(faceRatio = newRatio),
-                                                activeVideo.width,
-                                                activeVideo.height
+                                                clampedSplit.copy(faceRatio = newRatio)
                                             )
                                         },
                                         valueRange = 0.25f..0.55f,
@@ -964,9 +975,42 @@ fun EditorScreen(
                                     )
                                 }
 
+                                // Fit mode selector: Cover (no distortion) vs Stretch
+                                FlowRow(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    val isCover = clampedSplit.fitMode != SplitLayoutHelper.FIT_STRETCH
+                                    FilterChip(
+                                        selected = isCover,
+                                        onClick = {
+                                            hasCustomSplit = true
+                                            splitLayout = clampedSplit.copy(fitMode = SplitLayoutHelper.FIT_COVER)
+                                        },
+                                        label = { Text("Preencher (corta sem distorcer)") },
+                                        modifier = Modifier.testTag("split_fit_cover_chip")
+                                    )
+                                    FilterChip(
+                                        selected = !isCover,
+                                        onClick = {
+                                            hasCustomSplit = true
+                                            splitLayout = clampedSplit.copy(fitMode = SplitLayoutHelper.FIT_STRETCH)
+                                        },
+                                        label = { Text("Esticar") },
+                                        modifier = Modifier.testTag("split_fit_stretch_chip")
+                                    )
+                                }
+
+                                Text(
+                                    text = "Cada caixa é livre: mude largura e altura separadas. A altura do rosto só muda o tamanho da faixa de cima no corte, sem mexer nas caixas.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+
                                 // Live Stacked 9:16 Preview Below (Face top, Game bottom)
                                 Text(
-                                    text = "Prévia 9:16 ao vivo (Rosto em cima + Jogo embaixo)",
+                                    text = "Prévia do corte 9:16",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -989,12 +1033,12 @@ fun EditorScreen(
                                     if (tick >= 0 && textureView.isAvailable) {
                                         val bmpW = previewBufferBitmap.width
                                         val bmpH = previewBufferBitmap.height
-                                        val fRect = SplitLayoutHelper.faceRect(
+                                        val fRect = SplitLayoutHelper.effectiveFaceSampleRect(
                                             clampedSplit,
                                             activeVideo.width,
                                             activeVideo.height
                                         )
-                                        val gRect = SplitLayoutHelper.gameRect(
+                                        val gRect = SplitLayoutHelper.effectiveGameSampleRect(
                                             clampedSplit,
                                             activeVideo.width,
                                             activeVideo.height
@@ -1187,8 +1231,8 @@ fun EditorScreen(
                                 OutlinedButton(
                                     onClick = {
                                         if (isSplitMode) {
-                                            splitLayout = SplitLayoutHelper.clampLayout(
-                                                SplitLayout(),
+                                            hasCustomSplit = true
+                                            splitLayout = SplitLayoutHelper.defaultLayout(
                                                 activeVideo.width,
                                                 activeVideo.height
                                             )
