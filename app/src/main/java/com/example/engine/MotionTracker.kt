@@ -153,7 +153,7 @@ object MotionTracker {
         var lastFy = 0.45f
 
         try {
-            retriever.setDataSource(context, uri)
+            com.example.media.MediaProbe.setRetrieverDataSource(retriever, context, uri)
             for (idx in 0..sampleCount) {
                 coroutineContext.ensureActive()
                 val tRel = (idx * stepSec).coerceAtMost(dur)
@@ -237,6 +237,8 @@ object MotionTracker {
                 }
                 onProgress?.invoke(((idx + 1) * 100) / (sampleCount + 1))
             }
+        } catch (_: Exception) {
+            // Stream or codec does not support random frame seeking via MediaMetadataRetriever
         } finally {
             runCatching { retriever.release() }
         }

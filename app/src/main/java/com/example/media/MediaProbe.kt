@@ -10,38 +10,184 @@ import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
 import android.provider.OpenableColumns
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.common.Timeline
+import androidx.media3.common.Tracks
+import androidx.media3.common.VideoSize
+import androidx.media3.exoplayer.ExoPlayer
 import com.example.data.VideoEntity
 import com.example.model.DeviceCapabilities
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.io.FileOutputStream
+import java.net.URI
 import java.util.UUID
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 object MediaProbe {
+
+    private val WEBPAGE_STREAM_HOSTS = setOf(
+        "youtube.com",
+        "www.youtube.com",
+        "m.youtube.com",
+        "youtu.be",
+        "twitch.tv",
+        "www.twitch.tv",
+        "m.twitch.tv",
+        "kick.com",
+        "www.kick.com",
+        "tiktok.com",
+        "www.tiktok.com",
+        "vm.tiktok.com",
+        "instagram.com",
+        "www.instagram.com",
+        "facebook.com",
+        "www.facebook.com",
+        "fb.watch"
+    )
+
+    private val DIRECT_MEDIA_EXTENSIONS = listOf(".m3u8", ".mpd", ".mp4", ".mov", ".webm", ".mkv")
+
+    fun isRemoteStreamUrl(raw: String): Boolean {
+        val lower = raw.trim().lowercase()
+        return lower.startsWith("http://") || lower.startsWith("https://")
+    }
+
+    fun isAdaptiveStreamUrl(raw: String): Boolean {
+        val pathOnly = raw.trim().lowercase().substringBefore('?').substringBefore('#')
+        return pathOnly.endsWith(".m3u8") || pathOnly.endsWith(".mpd")
+    }
+
+    fun validateStreamUrl(raw: String): Result<String> {
+        val trimmed = raw.trim()
+        if (trimmed.isBlank()) {
+            return Result.failure(IllegalArgumentException("Cole o link do stream (.m3u8, .mpd ou .mp4)."))
+        }
+        val parsed = runCatching { URI(trimmed) }.getOrNull()
+            ?: return Result.failure(IllegalArgumentException("Link inválido. Verifique o endereço completo com https:// ou http://."))
+        val scheme = parsed.scheme?.lowercase()
+        if (scheme != "http" && scheme != "https") {
+            return Result.failure(IllegalArgumentException("O link precisa começar com https:// ou http://."))
+        }
+        val host = parsed.host?.lowercase()?.takeIf { it.isNotBlank() }
+            ?: return Result.failure(IllegalArgumentException("Endereço do servidor inválido no link informado."))
+
+        val pathLower = (parsed.path ?: "").lowercase()
+        val looksDirectMedia = DIRECT_MEDIA_EXTENSIONS.any { pathLower.endsWith(it) }
+        if (host in WEBPAGE_STREAM_HOSTS && !looksDirectMedia) {
+            return Result.failure(
+                IllegalArgumentException(
+                    "Esse link é de uma página web. Cole a URL direta do stream (.m3u8, .mpd ou .mp4)."
+                )
+            )
+        }
+        return Result.success(trimmed)
+    }
+
+    fun inferStreamDisplayName(urlString: String, customTitle: String? = null): String {
+        val cleaned = customTitle?.trim()?.takeIf { it.isNotBlank() }
+        if (cleaned != null) return cleaned.take(80)
+
+        val parsed = runCatching { URI(urlString.trim()) }.getOrNull()
+        val host = parsed?.host?.removePrefix("www.")?.takeIf { it.isNotBlank() }
+        val seg = parsed?.path
+            ?.split('/')
+            ?.lastOrNull { it.isNotBlank() }
+            ?.takeIf { it.isNotBlank() && it.length <= 42 }
+
+        return when {
+            seg != null && host != null -> "$host • $seg".take(80)
+            seg != null -> seg.take(80)
+            host != null -> "Stream • $host".take(80)
+            else -> "Stream Online"
+        }
+    }
+
+    fun buildMediaItem(
+        uri: Uri,
+        startMs: Long? = null,
+        endMs: Long? = null
+    ): MediaItem {
+        val raw = uri.toString()
+        val pathLower = raw.lowercase().substringBefore('?').substringBefore('#')
+        val builder = MediaItem.Builder().setUri(uri)
+        when {
+            pathLower.endsWith(".m3u8") -> builder.setMimeType(MimeTypes.APPLICATION_M3U8)
+            pathLower.endsWith(".mpd") -> builder.setMimeType(MimeTypes.APPLICATION_MPD)
+        }
+        if (startMs != null && endMs != null && endMs > startMs) {
+            builder.setClippingConfiguration(
+                MediaItem.ClippingConfiguration.Builder()
+                    .setStartPositionMs(startMs)
+                    .setEndPositionMs(endMs)
+                    .build()
+            )
+        }
+        return builder.build()
+    }
+
+    fun setRetrieverDataSource(
+        retriever: MediaMetadataRetriever,
+        context: Context,
+        uri: Uri
+    ) {
+        if (isRemoteStreamUrl(uri.toString())) {
+            retriever.setDataSource(uri.toString(), emptyMap())
+        } else {
+            retriever.setDataSource(context, uri)
+        }
+    }
+
+    fun setExtractorDataSource(
+        extractor: MediaExtractor,
+        context: Context,
+        uri: Uri
+    ) {
+        if (isRemoteStreamUrl(uri.toString())) {
+            extractor.setDataSource(uri.toString(), emptyMap())
+        } else {
+            extractor.setDataSource(context, uri, null)
+        }
+    }
 
     suspend fun probeAndCreateVideo(
         context: Context,
         uri: Uri,
-        source: String
+        source: String,
+        customTitle: String? = null
     ): VideoEntity = withContext(Dispatchers.IO) {
+        if (isRemoteStreamUrl(uri.toString())) {
+            return@withContext probeAndCreateRemoteStreamVideo(context, uri, source, customTitle)
+        }
+
         val resolver = context.contentResolver
-        var displayName = "video_${System.currentTimeMillis().toString().takeLast(5)}.mp4"
+        var displayName = customTitle?.trim()?.takeIf { it.isNotBlank() }
+            ?: "video_${System.currentTimeMillis().toString().takeLast(5)}.mp4"
         var sizeBytes = 0L
 
-        resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)
-            ?.use { cursor ->
-                if (cursor.moveToFirst()) {
-                    val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                    val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
-                    if (nameIdx >= 0) {
-                        cursor.getString(nameIdx)?.takeIf { it.isNotBlank() }?.let { displayName = it }
-                    }
-                    if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
-                        sizeBytes = cursor.getLong(sizeIdx)
+        if (customTitle.isNullOrBlank()) {
+            resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)
+                ?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                        val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                        if (nameIdx >= 0) {
+                            cursor.getString(nameIdx)?.takeIf { it.isNotBlank() }?.let { displayName = it }
+                        }
+                        if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+                            sizeBytes = cursor.getLong(sizeIdx)
+                        }
                     }
                 }
-            }
+        }
 
         if (sizeBytes <= 0L) {
             runCatching {
@@ -123,6 +269,144 @@ object MediaProbe {
         )
     }
 
+    private data class RemoteProbeInfo(
+        val width: Int,
+        val height: Int,
+        val durationSec: Float,
+        val fps: Float,
+        val hasAudio: Boolean
+    )
+
+    private suspend fun probeAndCreateRemoteStreamVideo(
+        context: Context,
+        uri: Uri,
+        source: String,
+        customTitle: String?
+    ): VideoEntity {
+        val probe = probeRemoteStreamWithExoPlayer(context, uri)
+        val id = UUID.randomUUID().toString().replace("-", "").take(10)
+        val thumbPath = if (!isAdaptiveStreamUrl(uri.toString())) {
+            generateThumbnail(context, uri, id, probe.durationSec)
+        } else {
+            null
+        }
+        return VideoEntity(
+            id = id,
+            name = inferStreamDisplayName(uri.toString(), customTitle),
+            uriString = uri.toString(),
+            source = source,
+            width = probe.width,
+            height = probe.height,
+            rotation = 0,
+            fps = probe.fps,
+            durationSec = probe.durationSec,
+            sizeBytes = 0L,
+            hasAudio = probe.hasAudio,
+            thumbPath = thumbPath
+        )
+    }
+
+    private suspend fun probeRemoteStreamWithExoPlayer(
+        context: Context,
+        uri: Uri
+    ): RemoteProbeInfo {
+        val result = withTimeoutOrNull(18_000L) {
+            withContext(Dispatchers.Main) {
+                suspendCancellableCoroutine { cont ->
+                    val player = ExoPlayer.Builder(context).build()
+
+                    fun tryFinishIfReady() {
+                        if (!cont.isActive) return
+                        if (player.playbackState != Player.STATE_READY) return
+                        val vs = player.videoSize
+                        if (vs.width <= 0 || vs.height <= 0) return
+
+                        var durMs = player.duration
+                        var isSeekable = player.isCurrentMediaItemSeekable
+                        if (!player.currentTimeline.isEmpty) {
+                            val win = Timeline.Window()
+                            player.currentTimeline.getWindow(player.currentMediaItemIndex, win)
+                            if (durMs == C.TIME_UNSET || durMs <= 0L) {
+                                durMs = win.durationMs
+                            }
+                            isSeekable = win.isSeekable
+                        }
+
+                        if (durMs == C.TIME_UNSET || durMs <= 500L || !isSeekable) {
+                            player.release()
+                            cont.resumeWithException(
+                                IllegalStateException(
+                                    "Live sem janela DVR/busca não permite marcar início e fim. Use um replay/VOD (.m3u8 / .mp4) ou stream com DVR."
+                                )
+                            )
+                            return
+                        }
+
+                        var fps = 30f
+                        var hasAudio = false
+                        val tracks = player.currentTracks
+                        for (group in tracks.groups) {
+                            if (group.type == C.TRACK_TYPE_VIDEO && group.length > 0) {
+                                val f = group.getTrackFormat(0).frameRate
+                                if (f > 0f && f <= 120f) {
+                                    fps = f
+                                }
+                            } else if (group.type == C.TRACK_TYPE_AUDIO && group.length > 0) {
+                                hasAudio = true
+                            }
+                        }
+
+                        val info = RemoteProbeInfo(
+                            width = vs.width,
+                            height = vs.height,
+                            durationSec = (durMs / 1000f).coerceAtLeast(1f),
+                            fps = fps,
+                            hasAudio = hasAudio
+                        )
+                        player.release()
+                        cont.resume(info)
+                    }
+
+                    val listener = object : Player.Listener {
+                        override fun onPlaybackStateChanged(playbackState: Int) {
+                            tryFinishIfReady()
+                        }
+
+                        override fun onVideoSizeChanged(videoSize: VideoSize) {
+                            tryFinishIfReady()
+                        }
+
+                        override fun onTracksChanged(tracks: Tracks) {
+                            tryFinishIfReady()
+                        }
+
+                        override fun onPlayerError(error: PlaybackException) {
+                            if (!cont.isActive) return
+                            player.release()
+                            val detail = error.localizedMessage ?: error.errorCodeName
+                            cont.resumeWithException(
+                                IllegalStateException("Não foi possível abrir o stream: $detail")
+                            )
+                        }
+                    }
+
+                    cont.invokeOnCancellation {
+                        player.removeListener(listener)
+                        player.release()
+                    }
+
+                    player.addListener(listener)
+                    player.setMediaItem(buildMediaItem(uri))
+                    player.playWhenReady = false
+                    player.prepare()
+                }
+            }
+        }
+        return result ?: throw IllegalStateException(
+            "Tempo esgotado ao conectar no link do stream. Verifique a URL e a conexão."
+        )
+    }
+
     private fun generateThumbnail(
         context: Context,
         uri: Uri,
@@ -133,7 +417,7 @@ object MediaProbe {
         val thumbFile = File(thumbsDir, "$videoId.jpg")
         val retriever = MediaMetadataRetriever()
         return try {
-            retriever.setDataSource(context, uri)
+            setRetrieverDataSource(retriever, context, uri)
             val seekUs = (minOf(2.0f, (durationSec * 0.15f).coerceAtLeast(0f)) * 1_000_000L).toLong()
             val frame: Bitmap? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
                 retriever.getScaledFrameAtTime(seekUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 480, 270)

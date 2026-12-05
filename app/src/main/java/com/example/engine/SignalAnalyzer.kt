@@ -217,7 +217,7 @@ object SignalAnalyzer {
         val binPeak = FloatArray(numBins) { 0f }
 
         try {
-            extractor.setDataSource(context, uri, null)
+            com.example.media.MediaProbe.setExtractorDataSource(extractor, context, uri)
             var audioIdx = -1
             var audioFormat: MediaFormat? = null
             for (i in 0 until extractor.trackCount) {
@@ -373,7 +373,7 @@ object SignalAnalyzer {
         val retriever = MediaMetadataRetriever()
         var prevLuma: IntArray? = null
         try {
-            retriever.setDataSource(context, uri)
+            com.example.media.MediaProbe.setRetrieverDataSource(retriever, context, uri)
             for (idx in 0 until sampleCount) {
                 coroutineContext.ensureActive()
                 val tSec = (idx * stepSec).coerceAtMost(durationSec - 0.05f).coerceAtLeast(0f)
@@ -409,6 +409,8 @@ object SignalAnalyzer {
                     onProgress(((idx + 1) * 100) / sampleCount)
                 }
             }
+        } catch (_: Exception) {
+            // Remote adaptive streams do not support MediaMetadataRetriever frame seeking
         } finally {
             runCatching { retriever.release() }
         }

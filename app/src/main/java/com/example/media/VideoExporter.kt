@@ -128,15 +128,11 @@ object VideoExporter {
             listOf(panZoomTransformation, presentationEffect)
         }
 
-        val mediaItem = MediaItem.Builder()
-            .setUri(Uri.parse(video.uriString))
-            .setClippingConfiguration(
-                MediaItem.ClippingConfiguration.Builder()
-                    .setStartPositionMs(startMs)
-                    .setEndPositionMs(endMs)
-                    .build()
-            )
-            .build()
+        val mediaItem = MediaProbe.buildMediaItem(
+            uri = Uri.parse(video.uriString),
+            startMs = startMs,
+            endMs = endMs
+        )
 
         val editedBuilder = EditedMediaItem.Builder(mediaItem)
             .setEffects(Effects(emptyList(), videoEffects))

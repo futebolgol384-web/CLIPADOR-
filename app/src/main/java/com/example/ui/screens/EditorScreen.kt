@@ -99,6 +99,7 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import com.example.engine.MotionTracker
+import com.example.media.MediaProbe
 import com.example.model.ExportPreset
 import com.example.model.NormalizedCropRect
 import com.example.model.SplitLayout
@@ -250,7 +251,7 @@ fun EditorScreen(
 
     LaunchedEffect(activeVideo?.uriString) {
         if (activeVideo != null) {
-            exoPlayer.setMediaItem(MediaItem.fromUri(Uri.parse(activeVideo.uriString)))
+            exoPlayer.setMediaItem(MediaProbe.buildMediaItem(Uri.parse(activeVideo.uriString)))
             exoPlayer.prepare()
             exoPlayer.seekTo((startSec * 1000f).toLong())
             currentTimeSec = startSec
@@ -454,10 +455,15 @@ fun EditorScreen(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text("Player e Corte Preciso", style = MaterialTheme.typography.titleMedium)
-                                MetricChip(
-                                    "${formatDurationSec(currentTimeSec)} / ${formatDurationSec(activeVideo.durationSec)}",
-                                    accentColor = VnixCyan
-                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    if (activeVideo.source == "stream-url") {
+                                        MetricChip("Stream", accentColor = VnixEmerald)
+                                    }
+                                    MetricChip(
+                                        "${formatDurationSec(currentTimeSec)} / ${formatDurationSec(activeVideo.durationSec)}",
+                                        accentColor = VnixCyan
+                                    )
+                                }
                             }
 
                             // Source Video Stage + Live Crop Overlay (Normal or Rosto + jogo)

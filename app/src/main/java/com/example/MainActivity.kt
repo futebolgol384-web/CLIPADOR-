@@ -273,6 +273,9 @@ fun VnixStudioApp(viewModel: VnixViewModel) {
                                     onPickMediaUri = { uri, source, persist ->
                                         viewModel.importVideoUri(uri, source, persist)
                                         navigateToTab(DashboardRoute)
+                                    },
+                                    onImportStreamUrl = { url, title ->
+                                        viewModel.importStreamUrl(url, title)
                                     }
                                 )
                             }

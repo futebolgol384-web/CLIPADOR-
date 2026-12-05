@@ -2,6 +2,7 @@ package com.example
 
 import com.example.engine.MotionTracker
 import com.example.engine.SignalAnalyzer
+import com.example.media.MediaProbe
 import com.example.model.SceneEvent
 import com.example.model.SilenceInterval
 import com.example.model.SplitLayout
@@ -9,6 +10,7 @@ import com.example.model.SplitLayoutHelper
 import com.example.model.TrackKeyframe
 import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlin.math.abs
@@ -196,5 +198,24 @@ class VnixEngineUnitTest {
         val legacyDecoded = json.decodeFromString<SplitLayout>(legacyJson)
         assertEquals(0.25f, legacyDecoded.faceW, 0.0001f)
         assertEquals(SplitLayoutHelper.FIT_COVER, legacyDecoded.fitMode)
+    }
+
+    @Test
+    fun streamUrl_validationAndAdaptiveDetection() {
+        assertTrue(MediaProbe.validateStreamUrl("https://cdn.example.com/live/stream.m3u8?token=abc").isSuccess)
+        assertTrue(MediaProbe.validateStreamUrl("http://192.168.1.10:8080/vod.mp4").isSuccess)
+        assertTrue(MediaProbe.validateStreamUrl("https://www.twitch.tv/live").isFailure)
+        assertTrue(MediaProbe.validateStreamUrl("https://youtube.com/watch?v=12345").isFailure)
+        assertTrue(MediaProbe.validateStreamUrl("ftp://example.com/video.mp4").isFailure)
+        assertTrue(MediaProbe.validateStreamUrl("   ").isFailure)
+
+        assertTrue(MediaProbe.isAdaptiveStreamUrl("https://cdn.example.com/master.m3u8?exp=99"))
+        assertTrue(MediaProbe.isAdaptiveStreamUrl("https://cdn.example.com/manifest.mpd"))
+        assertFalse(MediaProbe.isAdaptiveStreamUrl("https://cdn.example.com/replay.mp4"))
+        assertTrue(MediaProbe.isRemoteStreamUrl("https://cdn.example.com/replay.mp4"))
+        assertFalse(MediaProbe.isRemoteStreamUrl("content://media/external/video/media/42"))
+
+        assertEquals("Live CS2", MediaProbe.inferStreamDisplayName("https://cdn.example.com/live.m3u8", "Live CS2"))
+        assertTrue(MediaProbe.inferStreamDisplayName("https://cdn.example.com/stream/live.m3u8", null).contains("live.m3u8"))
     }
 }

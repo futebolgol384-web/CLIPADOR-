@@ -232,6 +232,28 @@ class VnixViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun importStreamUrl(rawUrl: String, customTitle: String? = null) {
+        val validated = MediaProbe.validateStreamUrl(rawUrl).getOrElse { err ->
+            emitToast(err.message ?: "Link de stream inválido.", isError = true)
+            return
+        }
+        enqueueJob(JobKind.IMPORT, "Conectar stream") { jobId ->
+            updateJob(jobId, progress = 20, message = "Lendo stream sem baixar vídeo...")
+            val video = MediaProbe.probeAndCreateVideo(
+                context = getApplication(),
+                uri = Uri.parse(validated),
+                source = "stream-url",
+                customTitle = customTitle
+            )
+            repository.saveVideo(video)
+            activeVideoIdFlow.value = video.id
+            activeClipIdFlow.value = null
+            activeTrackFlow.value = emptyList()
+            emitToast("Stream \"${video.name}\" pronto para cortar!")
+            _events.tryEmit(StudioEvent.NavigateToTab(com.example.ui.navigation.EditorRoute))
+        }
+    }
+
     fun deleteVideo(videoId: String) {
         viewModelScope.launch(Dispatchers.IO) {
             val v = repository.getVideo(videoId)
@@ -254,6 +276,10 @@ class VnixViewModel(application: Application) : AndroidViewModel(application) {
     ) {
         val video = uiState.value.videos.firstOrNull { it.id == videoId } ?: run {
             emitToast("Selecione um vídeo válido primeiro.", isError = true)
+            return
+        }
+        if (MediaProbe.isAdaptiveStreamUrl(video.uriString)) {
+            emitToast("Streams HLS/DASH (.m3u8/.mpd) devem ser cortados direto no Editor sem análise automática.", isError = false)
             return
         }
         enqueueJob(JobKind.ANALYZE, "Análise: ${video.name}") { jobId ->
@@ -290,6 +316,10 @@ class VnixViewModel(application: Application) : AndroidViewModel(application) {
 
     fun recalculateMotionTrack(videoId: String, startSec: Float, endSec: Float) {
         val video = uiState.value.videos.firstOrNull { it.id == videoId } ?: return
+        if (MediaProbe.isAdaptiveStreamUrl(video.uriString)) {
+            emitToast("Rastreamento automático funciona apenas em arquivos MP4; ajuste no Editor ou use Rosto + jogo.", isError = false)
+            return
+        }
         viewModelScope.launch {
             isTrackingFlow.value = true
             try {
@@ -510,8 +540,9 @@ class VnixViewModel(application: Application) : AndroidViewModel(application) {
                 ?: throw IllegalStateException("Vídeo de origem não encontrado.")
             val settings = settingsRepository.getSettings()
             val isSplitMode = clip.layoutMode == SplitLayoutHelper.MODE_SPLIT
-            var track = if (isSplitMode) emptyList() else repository.decodeKeyframes(clip.keyframesJson)
-            if (!isSplitMode && clip.autoFollow && track.isEmpty()) {
+            val isAdaptiveStream = MediaProbe.isAdaptiveStreamUrl(video.uriString)
+            var track = if (isSplitMode || isAdaptiveStream) emptyList() else repository.decodeKeyframes(clip.keyframesJson)
+            if (!isSplitMode && !isAdaptiveStream && clip.autoFollow && track.isEmpty()) {
                 updateJob(jobId, progress = 5, message = "Calculando rastreamento de movimento...")
                 track = MotionTracker.computeMotionTrack(
                     context = getApplication(),
