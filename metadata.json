@@ -1,0 +1,6 @@
+{
+  "name": "VNIX Clipador",
+  "description": "Estudio local de clipes verticais 9:16 com analise acustica e visual de momentos e enquadramento automatico.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
