@@ -4,7 +4,10 @@ import com.example.engine.MotionTracker
 import com.example.engine.SignalAnalyzer
 import com.example.model.SceneEvent
 import com.example.model.SilenceInterval
+import com.example.model.SplitLayout
+import com.example.model.SplitLayoutHelper
 import com.example.model.TrackKeyframe
+import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -112,5 +115,59 @@ class VnixEngineUnitTest {
                 assertTrue(overlap / minLen <= 0.25f)
             }
         }
+    }
+
+    @Test
+    fun splitLayout_locksAspectRatioAndClampsWithinFrame() {
+        val srcW = 1920
+        val srcH = 1080
+        val outAspect = 9f / 16f
+        val raw = SplitLayout(
+            faceCx = 1.5f,
+            faceCy = -0.5f,
+            faceW = 0.99f,
+            gameCx = -0.3f,
+            gameCy = 1.4f,
+            gameW = 0.99f,
+            faceRatio = 0.80f
+        )
+
+        val clamped = SplitLayoutHelper.clampLayout(raw, srcW, srcH, outAspect)
+        assertEquals(0.55f, clamped.faceRatio, 0.0001f)
+
+        val fRect = SplitLayoutHelper.faceRect(clamped, srcW, srcH, outAspect)
+        val gRect = SplitLayoutHelper.gameRect(clamped, srcW, srcH, outAspect)
+
+        // Boxes stay strictly inside [0..1]
+        assertTrue(fRect.left >= -0.0001f && fRect.right <= 1.0001f)
+        assertTrue(fRect.top >= -0.0001f && fRect.bottom <= 1.0001f)
+        assertTrue(gRect.left >= -0.0001f && gRect.right <= 1.0001f)
+        assertTrue(gRect.top >= -0.0001f && gRect.bottom <= 1.0001f)
+
+        // Pixel aspect ratio of each box matches its output strip aspect ratio (no stretching)
+        val faceBoxPixelAspect = (fRect.width * srcW) / (fRect.height * srcH)
+        val expectedFaceStripAspect = outAspect / clamped.faceRatio
+        assertEquals(expectedFaceStripAspect, faceBoxPixelAspect, 0.02f)
+
+        val gameBoxPixelAspect = (gRect.width * srcW) / (gRect.height * srcH)
+        val expectedGameStripAspect = outAspect / (1f - clamped.faceRatio)
+        assertEquals(expectedGameStripAspect, gameBoxPixelAspect, 0.02f)
+    }
+
+    @Test
+    fun splitLayout_serializationRoundTripPreservesFields() {
+        val json = Json { ignoreUnknownKeys = true }
+        val original = SplitLayout(
+            faceCx = 0.82f,
+            faceCy = 0.25f,
+            faceW = 0.28f,
+            gameCx = 0.48f,
+            gameCy = 0.52f,
+            gameW = 0.46f,
+            faceRatio = 0.42f
+        )
+        val encoded = json.encodeToString(original)
+        val decoded = json.decodeFromString<SplitLayout>(encoded)
+        assertEquals(original, decoded)
     }
 }

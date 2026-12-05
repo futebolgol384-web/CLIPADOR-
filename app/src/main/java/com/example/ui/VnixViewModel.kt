@@ -23,6 +23,8 @@ import com.example.model.DeviceCapabilities
 import com.example.model.ExportPreset
 import com.example.model.JobKind
 import com.example.model.JobStatus
+import com.example.model.SplitLayout
+import com.example.model.SplitLayoutHelper
 import com.example.model.StudioJob
 import com.example.model.StudioSettings
 import com.example.model.TrackKeyframe
@@ -84,7 +86,9 @@ class VnixViewModel(application: Application) : AndroidViewModel(application) {
         application,
         VnixDatabase::class.java,
         "vnix_clipador.db"
-    ).build()
+    )
+        .addMigrations(VnixDatabase.MIGRATION_1_2)
+        .build()
 
     private val repository = VnixRepository(db)
     private val settingsRepository = SettingsRepository(application)
@@ -319,14 +323,27 @@ class VnixViewModel(application: Application) : AndroidViewModel(application) {
         autoFollow: Boolean,
         zoom: Float,
         offsetX: Float,
-        offsetY: Float
+        offsetY: Float,
+        layoutMode: String = SplitLayoutHelper.MODE_NORMAL,
+        splitLayout: SplitLayout = SplitLayout()
     ): ClipEntity {
         val video = repository.getVideo(videoId) ?: throw IllegalStateException("Vídeo não encontrado.")
         val clampedStart = startSec.coerceIn(0f, (video.durationSec - 0.5f).coerceAtLeast(0f))
         val clampedEnd = endSec.coerceIn(clampedStart + 0.5f, video.durationSec)
         val existing = clipId?.let { repository.getClip(it) }
+        val normalizedMode = if (layoutMode == SplitLayoutHelper.MODE_SPLIT) {
+            SplitLayoutHelper.MODE_SPLIT
+        } else {
+            SplitLayoutHelper.MODE_NORMAL
+        }
         val track = activeTrackFlow.value
         val keyframesJson = if (track.isNotEmpty()) repository.encodeKeyframes(track) else existing?.keyframesJson
+        val splitJson = if (normalizedMode == SplitLayoutHelper.MODE_SPLIT) {
+            val clampedSplit = SplitLayoutHelper.clampLayout(splitLayout, video.width, video.height)
+            repository.encodeSplitLayout(clampedSplit)
+        } else {
+            existing?.splitJson
+        }
 
         val clip = ClipEntity(
             id = existing?.id ?: "man_${videoId}_${UUID.randomUUID().toString().take(6)}",
@@ -350,6 +367,8 @@ class VnixViewModel(application: Application) : AndroidViewModel(application) {
             offsetX = offsetX.coerceIn(-1f, 1f),
             offsetY = offsetY.coerceIn(-1f, 1f),
             keyframesJson = keyframesJson,
+            layoutMode = normalizedMode,
+            splitJson = splitJson,
             createdAt = existing?.createdAt ?: System.currentTimeMillis()
         )
         repository.saveClip(clip)
@@ -367,7 +386,9 @@ class VnixViewModel(application: Application) : AndroidViewModel(application) {
         autoFollow: Boolean,
         zoom: Float,
         offsetX: Float,
-        offsetY: Float
+        offsetY: Float,
+        layoutMode: String = SplitLayoutHelper.MODE_NORMAL,
+        splitLayout: SplitLayout = SplitLayout()
     ) {
         viewModelScope.launch {
             runCatching {
@@ -382,7 +403,9 @@ class VnixViewModel(application: Application) : AndroidViewModel(application) {
                     autoFollow = autoFollow,
                     zoom = zoom,
                     offsetX = offsetX,
-                    offsetY = offsetY
+                    offsetY = offsetY,
+                    layoutMode = layoutMode,
+                    splitLayout = splitLayout
                 )
             }.onSuccess {
                 emitToast("Clipe salvo!")
@@ -428,6 +451,8 @@ class VnixViewModel(application: Application) : AndroidViewModel(application) {
         zoom: Float,
         offsetX: Float,
         offsetY: Float,
+        layoutMode: String = SplitLayoutHelper.MODE_NORMAL,
+        splitLayout: SplitLayout = SplitLayout(),
         preset: ExportPreset
     ) {
         viewModelScope.launch {
@@ -443,7 +468,9 @@ class VnixViewModel(application: Application) : AndroidViewModel(application) {
                     autoFollow = autoFollow,
                     zoom = zoom,
                     offsetX = offsetX,
-                    offsetY = offsetY
+                    offsetY = offsetY,
+                    layoutMode = layoutMode,
+                    splitLayout = splitLayout
                 )
             }.getOrElse {
                 emitToast(it.message ?: "Erro ao preparar clipe.", isError = true)
@@ -482,8 +509,9 @@ class VnixViewModel(application: Application) : AndroidViewModel(application) {
             val video = repository.getVideo(clip.videoId)
                 ?: throw IllegalStateException("Vídeo de origem não encontrado.")
             val settings = settingsRepository.getSettings()
-            var track = repository.decodeKeyframes(clip.keyframesJson)
-            if (clip.autoFollow && track.isEmpty()) {
+            val isSplitMode = clip.layoutMode == SplitLayoutHelper.MODE_SPLIT
+            var track = if (isSplitMode) emptyList() else repository.decodeKeyframes(clip.keyframesJson)
+            if (!isSplitMode && clip.autoFollow && track.isEmpty()) {
                 updateJob(jobId, progress = 5, message = "Calculando rastreamento de movimento...")
                 track = MotionTracker.computeMotionTrack(
                     context = getApplication(),

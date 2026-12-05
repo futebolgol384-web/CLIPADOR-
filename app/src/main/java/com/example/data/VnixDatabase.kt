@@ -7,6 +7,8 @@ import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.RoomDatabase
 import androidx.room.Transaction
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.flow.Flow
 
 @Dao
@@ -71,11 +73,20 @@ interface ExportDao {
 
 @Database(
     entities = [VideoEntity::class, ClipEntity::class, ExportEntity::class],
-    version = 1,
+    version = 2,
     exportSchema = false
 )
 abstract class VnixDatabase : RoomDatabase() {
     abstract fun videoDao(): VideoDao
     abstract fun clipDao(): ClipDao
     abstract fun exportDao(): ExportDao
+
+    companion object {
+        val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE clips ADD COLUMN layoutMode TEXT NOT NULL DEFAULT 'normal'")
+                db.execSQL("ALTER TABLE clips ADD COLUMN splitJson TEXT")
+            }
+        }
+    }
 }

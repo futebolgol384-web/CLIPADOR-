@@ -1,6 +1,7 @@
 package com.example.data
 
 import com.example.model.AnalysisResultData
+import com.example.model.SplitLayout
 import com.example.model.TrackKeyframe
 import kotlinx.coroutines.flow.Flow
 import kotlinx.serialization.json.Json
@@ -43,5 +44,12 @@ class VnixRepository(
     fun decodeKeyframes(raw: String?): List<TrackKeyframe> {
         if (raw.isNullOrBlank()) return emptyList()
         return runCatching { json.decodeFromString<List<TrackKeyframe>>(raw) }.getOrDefault(emptyList())
+    }
+
+    fun encodeSplitLayout(layout: SplitLayout): String = json.encodeToString(layout)
+
+    fun decodeSplitLayout(raw: String?): SplitLayout {
+        if (raw.isNullOrBlank()) return SplitLayout()
+        return runCatching { json.decodeFromString<SplitLayout>(raw) }.getOrDefault(SplitLayout())
     }
 }

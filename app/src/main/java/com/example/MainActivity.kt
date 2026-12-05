@@ -307,13 +307,15 @@ fun VnixStudioApp(viewModel: VnixViewModel) {
                                     onRecalculateTrack = { vidId, s, e ->
                                         viewModel.recalculateMotionTrack(vidId, s, e)
                                     },
-                                    onSaveClip = { clipId, vidId, title, s, e, res, autoFollow, zoom, ox, oy ->
-                                        viewModel.saveClipAndNotify(clipId, vidId, title, s, e, res, autoFollow, zoom, ox, oy)
+                                    onSaveClip = { clipId, vidId, title, s, e, res, autoFollow, zoom, ox, oy, layoutMode, splitLayout ->
+                                        viewModel.saveClipAndNotify(
+                                            clipId, vidId, title, s, e, res, autoFollow, zoom, ox, oy, layoutMode, splitLayout
+                                        )
                                     },
                                     onDeleteClip = { clipId -> viewModel.deleteClip(clipId) },
-                                    onExportSingle = { clipId, vidId, title, s, e, res, autoFollow, zoom, ox, oy, preset ->
+                                    onExportSingle = { clipId, vidId, title, s, e, res, autoFollow, zoom, ox, oy, layoutMode, splitLayout, preset ->
                                         viewModel.exportSingleFromEditor(
-                                            clipId, vidId, title, s, e, res, autoFollow, zoom, ox, oy, preset
+                                            clipId, vidId, title, s, e, res, autoFollow, zoom, ox, oy, layoutMode, splitLayout, preset
                                         )
                                     }
                                 )

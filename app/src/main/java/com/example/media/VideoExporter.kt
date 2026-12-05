@@ -32,10 +32,13 @@ import com.example.data.VideoEntity
 import com.example.engine.MotionTracker
 import com.example.model.EncodeQualityPreset
 import com.example.model.ExportPreset
+import com.example.model.SplitLayout
+import com.example.model.SplitLayoutHelper
 import com.example.model.TrackKeyframe
 import com.example.model.VideoResolution
 import kotlinx.coroutines.CancellableContinuation
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.serialization.json.Json
 import java.io.File
 import java.io.FileInputStream
 import java.util.UUID
@@ -44,6 +47,8 @@ import kotlin.coroutines.resumeWithException
 
 @UnstableApi
 object VideoExporter {
+
+    private val splitJson = Json { ignoreUnknownKeys = true }
 
     suspend fun exportClip(
         context: Context,
@@ -67,51 +72,61 @@ object VideoExporter {
             throw IllegalArgumentException("Duração do corte precisa ser de pelo menos 0.5 segundo.")
         }
 
-        val srcW = video.width.coerceAtLeast(16)
-        val srcH = video.height.coerceAtLeast(16)
-        val zoom = clip.zoom.coerceIn(1.0f, 3.0f)
-        val offX = clip.offsetX.coerceIn(-1f, 1f)
-        val offY = clip.offsetY.coerceIn(-1f, 1f)
-        val autoFollow = clip.autoFollow && keyframes.isNotEmpty()
+        val isSplitMode = clip.layoutMode == SplitLayoutHelper.MODE_SPLIT
+        val autoFollow = !isSplitMode && clip.autoFollow && keyframes.isNotEmpty()
 
-        val cropBox = MotionTracker.computeCropBox(srcW, srcH, zoom)
+        val videoEffects: List<Effect> = if (isSplitMode) {
+            val layout = clip.splitJson
+                ?.takeIf { it.isNotBlank() }
+                ?.let { raw -> runCatching { splitJson.decodeFromString<SplitLayout>(raw) }.getOrNull() }
+                ?: SplitLayout()
+            listOf(SplitScreenGlEffect(layout, outW, outH))
+        } else {
+            val srcW = video.width.coerceAtLeast(16)
+            val srcH = video.height.coerceAtLeast(16)
+            val zoom = clip.zoom.coerceIn(1.0f, 3.0f)
+            val offX = clip.offsetX.coerceIn(-1f, 1f)
+            val offY = clip.offsetY.coerceIn(-1f, 1f)
 
-        val panZoomTransformation = MatrixTransformation { presentationTimeUs ->
-            val tRelSec = (presentationTimeUs / 1_000_000f).coerceAtLeast(0f)
-            val (fx, fy) = if (autoFollow) {
-                val (trX, trY) = MotionTracker.interpolateTrackAt(keyframes, tRelSec)
-                (trX + offX * 0.35f).coerceIn(0f, 1f) to (trY + offY * 0.35f).coerceIn(0f, 1f)
-            } else {
-                (0.5f + offX * 0.5f).coerceIn(0f, 1f) to (0.5f + offY * 0.5f).coerceIn(0f, 1f)
+            val cropBox = MotionTracker.computeCropBox(srcW, srcH, zoom)
+
+            val panZoomTransformation = MatrixTransformation { presentationTimeUs ->
+                val tRelSec = (presentationTimeUs / 1_000_000f).coerceAtLeast(0f)
+                val (fx, fy) = if (autoFollow) {
+                    val (trX, trY) = MotionTracker.interpolateTrackAt(keyframes, tRelSec)
+                    (trX + offX * 0.35f).coerceIn(0f, 1f) to (trY + offY * 0.35f).coerceIn(0f, 1f)
+                } else {
+                    (0.5f + offX * 0.5f).coerceIn(0f, 1f) to (0.5f + offY * 0.5f).coerceIn(0f, 1f)
+                }
+
+                val (cropX, cropY) = MotionTracker.cropXYFromFocus(
+                    srcW = srcW,
+                    srcH = srcH,
+                    cropW = cropBox.cropWidth,
+                    cropH = cropBox.cropHeight,
+                    focusX = fx,
+                    focusY = fy
+                )
+
+                val centerPxX = cropX + cropBox.cropWidth / 2f
+                val centerPxY = cropY + cropBox.cropHeight / 2f
+                val centerNdcX = (centerPxX / srcW) * 2f - 1f
+                val centerNdcY = 1f - (centerPxY / srcH) * 2f
+
+                Matrix().apply {
+                    postTranslate(-centerNdcX, -centerNdcY)
+                    postScale(zoom, zoom)
+                }
             }
 
-            val (cropX, cropY) = MotionTracker.cropXYFromFocus(
-                srcW = srcW,
-                srcH = srcH,
-                cropW = cropBox.cropWidth,
-                cropH = cropBox.cropHeight,
-                focusX = fx,
-                focusY = fy
+            val presentationEffect = Presentation.createForWidthAndHeight(
+                outW,
+                outH,
+                Presentation.LAYOUT_SCALE_TO_FIT_WITH_CROP
             )
 
-            val centerPxX = cropX + cropBox.cropWidth / 2f
-            val centerPxY = cropY + cropBox.cropHeight / 2f
-            val centerNdcX = (centerPxX / srcW) * 2f - 1f
-            val centerNdcY = 1f - (centerPxY / srcH) * 2f
-
-            Matrix().apply {
-                postTranslate(-centerNdcX, -centerNdcY)
-                postScale(zoom, zoom)
-            }
+            listOf(panZoomTransformation, presentationEffect)
         }
-
-        val presentationEffect = Presentation.createForWidthAndHeight(
-            outW,
-            outH,
-            Presentation.LAYOUT_SCALE_TO_FIT_WITH_CROP
-        )
-
-        val videoEffects = listOf<Effect>(panZoomTransformation, presentationEffect)
 
         val mediaItem = MediaItem.Builder()
             .setUri(Uri.parse(video.uriString))

@@ -8,6 +8,8 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -51,6 +53,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExposedDropdownMenuBox
 import androidx.compose.material3.ExposedDropdownMenuDefaults
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -58,7 +61,6 @@ import androidx.compose.material3.MenuAnchorType
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -73,23 +75,34 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.TextMeasurer
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.drawText
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import com.example.engine.MotionTracker
 import com.example.model.ExportPreset
+import com.example.model.NormalizedCropRect
+import com.example.model.SplitLayout
+import com.example.model.SplitLayoutHelper
 import com.example.model.VideoResolution
 import com.example.ui.VnixUiState
 import com.example.ui.components.MetricChip
@@ -99,8 +112,11 @@ import com.example.ui.theme.VnixBorder
 import com.example.ui.theme.VnixCard
 import com.example.ui.theme.VnixCoral
 import com.example.ui.theme.VnixCyan
+import com.example.ui.theme.VnixEmerald
 import com.example.ui.theme.VnixPrimary
 import kotlinx.coroutines.delay
+import kotlinx.serialization.json.Json
+import kotlin.math.hypot
 import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -120,7 +136,9 @@ fun EditorScreen(
         autoFollow: Boolean,
         zoom: Float,
         offsetX: Float,
-        offsetY: Float
+        offsetY: Float,
+        layoutMode: String,
+        splitLayout: SplitLayout
     ) -> Unit,
     onDeleteClip: (String) -> Unit,
     onExportSingle: (
@@ -134,6 +152,8 @@ fun EditorScreen(
         zoom: Float,
         offsetX: Float,
         offsetY: Float,
+        layoutMode: String,
+        splitLayout: SplitLayout,
         preset: ExportPreset
     ) -> Unit
 ) {
@@ -143,6 +163,8 @@ fun EditorScreen(
     val videoClips = remember(uiState.clips, activeVideo?.id) {
         if (activeVideo == null) emptyList() else uiState.clips.filter { it.videoId == activeVideo.id }
     }
+    val splitJsonParser = remember { Json { ignoreUnknownKeys = true } }
+    val textMeasurer = rememberTextMeasurer()
 
     var clipTitle by remember(activeClip?.id, activeVideo?.id) {
         mutableStateOf(activeClip?.title ?: "Clipe Manual")
@@ -168,6 +190,29 @@ fun EditorScreen(
     var offsetY by remember(activeClip?.id, activeVideo?.id) {
         mutableFloatStateOf(activeClip?.offsetY ?: 0f)
     }
+    var layoutMode by remember(activeClip?.id, activeVideo?.id) {
+        mutableStateOf(
+            if (activeClip?.layoutMode == SplitLayoutHelper.MODE_SPLIT) {
+                SplitLayoutHelper.MODE_SPLIT
+            } else {
+                SplitLayoutHelper.MODE_NORMAL
+            }
+        )
+    }
+    var splitLayout by remember(activeClip?.id, activeVideo?.id) {
+        val initial = activeClip?.splitJson
+            ?.takeIf { it.isNotBlank() }
+            ?.let { raw -> runCatching { splitJsonParser.decodeFromString<SplitLayout>(raw) }.getOrNull() }
+            ?: SplitLayout()
+        mutableStateOf(
+            if (activeVideo != null) {
+                SplitLayoutHelper.clampLayout(initial, activeVideo.width, activeVideo.height)
+            } else {
+                initial
+            }
+        )
+    }
+    var selectedSplitBox by remember { mutableStateOf("face") }
     var exportPreset by remember { mutableStateOf(ExportPreset.SHORTS) }
 
     var isPlaying by remember { mutableStateOf(false) }
@@ -217,14 +262,18 @@ fun EditorScreen(
         if (activeClip != null) {
             exoPlayer.seekTo((activeClip.startSec * 1000f).toLong())
             currentTimeSec = activeClip.startSec
-            if (activeClip.autoFollow && uiState.activeTrack.isEmpty() && activeVideo != null) {
+            if (activeClip.layoutMode != SplitLayoutHelper.MODE_SPLIT &&
+                activeClip.autoFollow &&
+                uiState.activeTrack.isEmpty() &&
+                activeVideo != null
+            ) {
                 onRecalculateTrack(activeVideo.id, activeClip.startSec, activeClip.endSec)
             }
         }
     }
 
     // Poll player position & refresh live 9:16 portrait preview
-    LaunchedEffect(activeVideo?.id, isPlaying, zoom, offsetX, offsetY, autoFollow) {
+    LaunchedEffect(activeVideo?.id, isPlaying) {
         while (true) {
             if (activeVideo != null) {
                 val posSec = (exoPlayer.currentPosition / 1000f).coerceIn(0f, activeVideo.durationSec)
@@ -371,8 +420,10 @@ fun EditorScreen(
                 )
             }
         } else {
+            val isSplitMode = layoutMode == SplitLayoutHelper.MODE_SPLIT
+            val clampedSplit = SplitLayoutHelper.clampLayout(splitLayout, activeVideo.width, activeVideo.height)
             val cropBox = MotionTracker.computeCropBox(activeVideo.width, activeVideo.height, zoom)
-            val focusPair = if (autoFollow && uiState.activeTrack.isNotEmpty()) {
+            val focusPair = if (!isSplitMode && autoFollow && uiState.activeTrack.isNotEmpty()) {
                 val (tfx, tfy) = MotionTracker.interpolateTrackAt(
                     uiState.activeTrack,
                     (currentTimeSec - startSec).coerceAtLeast(0f)
@@ -408,7 +459,7 @@ fun EditorScreen(
                                 )
                             }
 
-                            // Source Video Stage + Live 9:16 Crop Overlay
+                            // Source Video Stage + Live Crop Overlay (Normal or Rosto + jogo)
                             Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -417,32 +468,129 @@ fun EditorScreen(
                                             .coerceIn(0.56f, 2.2f)
                                     )
                                     .clip(RoundedCornerShape(12.dp))
-                                    .background(Color.Black),
+                                    .background(Color.Black)
+                                    .pointerInput(activeVideo.id, layoutMode) {
+                                        if (layoutMode == SplitLayoutHelper.MODE_SPLIT) {
+                                            detectTapGestures { tapOffset ->
+                                                val nx = (tapOffset.x / size.width.toFloat().coerceAtLeast(1f)).coerceIn(0f, 1f)
+                                                val ny = (tapOffset.y / size.height.toFloat().coerceAtLeast(1f)).coerceIn(0f, 1f)
+                                                val fRect = SplitLayoutHelper.faceRect(splitLayout, activeVideo.width, activeVideo.height)
+                                                val gRect = SplitLayoutHelper.gameRect(splitLayout, activeVideo.width, activeVideo.height)
+                                                val inFace = nx in fRect.left..fRect.right && ny in fRect.top..fRect.bottom
+                                                val inGame = nx in gRect.left..gRect.right && ny in gRect.top..gRect.bottom
+                                                when {
+                                                    inFace && !inGame -> selectedSplitBox = "face"
+                                                    inGame && !inFace -> selectedSplitBox = "game"
+                                                    inFace && inGame -> {
+                                                        val dFace = hypot(nx - fRect.centerX, ny - fRect.centerY)
+                                                        val dGame = hypot(nx - gRect.centerX, ny - gRect.centerY)
+                                                        selectedSplitBox = if (dFace <= dGame) "face" else "game"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    .pointerInput(activeVideo.id, layoutMode) {
+                                        if (layoutMode == SplitLayoutHelper.MODE_SPLIT) {
+                                            detectTransformGestures { _, pan, zoomChange, _ ->
+                                                if (pan == Offset.Zero && zoomChange == 1f) return@detectTransformGestures
+                                                val dx = pan.x / size.width.toFloat().coerceAtLeast(1f)
+                                                val dy = pan.y / size.height.toFloat().coerceAtLeast(1f)
+                                                val cur = splitLayout
+                                                val updated = if (selectedSplitBox == "face") {
+                                                    cur.copy(
+                                                        faceCx = cur.faceCx + dx,
+                                                        faceCy = cur.faceCy + dy,
+                                                        faceW = cur.faceW * zoomChange
+                                                    )
+                                                } else {
+                                                    cur.copy(
+                                                        gameCx = cur.gameCx + dx,
+                                                        gameCy = cur.gameCy + dy,
+                                                        gameW = cur.gameW * zoomChange
+                                                    )
+                                                }
+                                                splitLayout = SplitLayoutHelper.clampLayout(
+                                                    updated,
+                                                    activeVideo.width,
+                                                    activeVideo.height
+                                                )
+                                            }
+                                        }
+                                    },
                                 contentAlignment = Alignment.Center
                             ) {
                                 AndroidView(
                                     factory = { textureView },
                                     modifier = Modifier.fillMaxSize()
                                 )
-                                Canvas(modifier = Modifier.fillMaxSize()) {
-                                    val (cx, cy) = MotionTracker.cropXYFromFocus(
-                                        activeVideo.width,
-                                        activeVideo.height,
-                                        cropBox.cropWidth,
-                                        cropBox.cropHeight,
-                                        focusPair.first,
-                                        focusPair.second
-                                    )
-                                    val rx = (cx.toFloat() / activeVideo.width) * size.width
-                                    val ry = (cy.toFloat() / activeVideo.height) * size.height
-                                    val rw = (cropBox.cropWidth.toFloat() / activeVideo.width) * size.width
-                                    val rh = (cropBox.cropHeight.toFloat() / activeVideo.height) * size.height
-                                    drawRect(
-                                        color = VnixCyan,
-                                        topLeft = Offset(rx, ry),
-                                        size = Size(rw, rh),
-                                        style = Stroke(width = 3f)
-                                    )
+                                Canvas(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .testTag(if (isSplitMode) "split_overlay_canvas" else "normal_overlay_canvas")
+                                ) {
+                                    if (isSplitMode) {
+                                        val fRect = SplitLayoutHelper.faceRect(
+                                            clampedSplit,
+                                            activeVideo.width,
+                                            activeVideo.height
+                                        )
+                                        val gRect = SplitLayoutHelper.gameRect(
+                                            clampedSplit,
+                                            activeVideo.width,
+                                            activeVideo.height
+                                        )
+                                        if (selectedSplitBox == "face") {
+                                            drawSplitOverlayBox(
+                                                rect = gRect,
+                                                label = "JOGO",
+                                                color = VnixEmerald,
+                                                isSelected = false,
+                                                textMeasurer = textMeasurer
+                                            )
+                                            drawSplitOverlayBox(
+                                                rect = fRect,
+                                                label = "ROSTO",
+                                                color = VnixPrimary,
+                                                isSelected = true,
+                                                textMeasurer = textMeasurer
+                                            )
+                                        } else {
+                                            drawSplitOverlayBox(
+                                                rect = fRect,
+                                                label = "ROSTO",
+                                                color = VnixPrimary,
+                                                isSelected = false,
+                                                textMeasurer = textMeasurer
+                                            )
+                                            drawSplitOverlayBox(
+                                                rect = gRect,
+                                                label = "JOGO",
+                                                color = VnixEmerald,
+                                                isSelected = true,
+                                                textMeasurer = textMeasurer
+                                            )
+                                        }
+                                    } else {
+                                        val (cx, cy) = MotionTracker.cropXYFromFocus(
+                                            activeVideo.width,
+                                            activeVideo.height,
+                                            cropBox.cropWidth,
+                                            cropBox.cropHeight,
+                                            focusPair.first,
+                                            focusPair.second
+                                        )
+                                        val rx = (cx.toFloat() / activeVideo.width) * size.width
+                                        val ry = (cy.toFloat() / activeVideo.height) * size.height
+                                        val rw = (cropBox.cropWidth.toFloat() / activeVideo.width) * size.width
+                                        val rh = (cropBox.cropHeight.toFloat() / activeVideo.height) * size.height
+                                        drawRect(
+                                            color = VnixCyan,
+                                            topLeft = Offset(rx, ry),
+                                            size = Size(rw, rh),
+                                            style = Stroke(width = 3f)
+                                        )
+                                    }
                                 }
                             }
 
@@ -537,7 +685,9 @@ fun EditorScreen(
                                         if (endSec <= startSec + 0.5f) {
                                             endSec = (startSec + 15f).coerceAtMost(activeVideo.durationSec)
                                         }
-                                        if (autoFollow) onRecalculateTrack(activeVideo.id, startSec, endSec)
+                                        if (!isSplitMode && autoFollow) {
+                                            onRecalculateTrack(activeVideo.id, startSec, endSec)
+                                        }
                                     },
                                     modifier = Modifier.testTag("mark_in_button")
                                 ) {
@@ -546,7 +696,9 @@ fun EditorScreen(
                                 OutlinedButton(
                                     onClick = {
                                         endSec = currentTimeSec.coerceAtLeast((startSec + 0.5f).coerceAtMost(activeVideo.durationSec))
-                                        if (autoFollow) onRecalculateTrack(activeVideo.id, startSec, endSec)
+                                        if (!isSplitMode && autoFollow) {
+                                            onRecalculateTrack(activeVideo.id, startSec, endSec)
+                                        }
                                     },
                                     modifier = Modifier.testTag("mark_out_button")
                                 ) {
@@ -591,7 +743,9 @@ fun EditorScreen(
                                             autoFollow,
                                             zoom,
                                             offsetX,
-                                            offsetY
+                                            offsetY,
+                                            layoutMode,
+                                            clampedSplit
                                         )
                                     },
                                     modifier = Modifier
@@ -636,122 +790,371 @@ fun EditorScreen(
                                 Text("Enquadramento 9:16", style = MaterialTheme.typography.titleMedium)
                                 MetricChip(
                                     label = when {
+                                        isSplitMode -> "Rosto + Jogo"
                                         uiState.isTrackingMotion -> "Rastreando..."
                                         autoFollow -> "Rastreamento Ativo"
                                         else -> "Modo Manual"
                                     },
-                                    accentColor = VnixCyan
+                                    accentColor = if (isSplitMode) VnixPrimary else VnixCyan
                                 )
                             }
 
-                            // Interactive 9:16 Portrait Canvas
-                            Canvas(
-                                modifier = Modifier
-                                    .width(198.dp)
-                                    .height(352.dp)
-                                    .clip(RoundedCornerShape(14.dp))
-                                    .background(Color(0xFF030509))
-                                    .border(2.dp, VnixCyan, RoundedCornerShape(14.dp))
-                                    .pointerInput(Unit) {
-                                        detectDragGestures { change, dragAmount ->
-                                            change.consume()
-                                            offsetX = (offsetX - (dragAmount.x / size.width) * 1.4f).coerceIn(-1f, 1f)
-                                            offsetY = (offsetY - (dragAmount.y / size.height) * 1.4f).coerceIn(-1f, 1f)
-                                        }
-                                    }
-                            ) {
-                                val tick = previewTick
-                                if (tick >= 0 && textureView.isAvailable) {
-                                    val bmpW = previewBufferBitmap.width
-                                    val bmpH = previewBufferBitmap.height
-                                    val bmpBox = MotionTracker.computeCropBox(bmpW, bmpH, zoom)
-                                    val (sx, sy) = MotionTracker.cropXYFromFocus(
-                                        bmpW,
-                                        bmpH,
-                                        bmpBox.cropWidth,
-                                        bmpBox.cropHeight,
-                                        focusPair.first,
-                                        focusPair.second
-                                    )
-                                    drawImage(
-                                        image = previewBufferBitmap.asImageBitmap(),
-                                        srcOffset = IntOffset(sx, sy),
-                                        srcSize = IntSize(bmpBox.cropWidth, bmpBox.cropHeight),
-                                        dstOffset = IntOffset.Zero,
-                                        dstSize = IntSize(size.width.roundToInt(), size.height.roundToInt())
-                                    )
-                                }
-                                drawRect(
-                                    color = Color.White.copy(alpha = 0.18f),
-                                    topLeft = Offset(12f, 36f),
-                                    size = Size(size.width - 24f, size.height - 96f),
-                                    style = Stroke(width = 1.5f)
-                                )
-                            }
-
-                            Text(
-                                text = "Arraste sobre a prévia 9:16 para ajustar o enquadramento",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-
+                            // Framing mode selector buttons: Normal | Rosto + jogo
                             Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(VnixBg)
-                                    .border(1.dp, VnixBorder, RoundedCornerShape(10.dp))
-                                    .padding(horizontal = 12.dp, vertical = 8.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text("Acompanhamento Automático", style = MaterialTheme.typography.titleSmall)
-                                    Text(
-                                        "Segue movimento principal automaticamente",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                OutlinedButton(
+                                    onClick = { layoutMode = SplitLayoutHelper.MODE_NORMAL },
+                                    colors = if (!isSplitMode) {
+                                        ButtonDefaults.buttonColors(
+                                            containerColor = VnixCyan,
+                                            contentColor = VnixBg
+                                        )
+                                    } else {
+                                        ButtonDefaults.outlinedButtonColors()
+                                    },
+                                    border = BorderStroke(1.dp, if (!isSplitMode) VnixCyan else VnixBorder),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(48.dp)
+                                        .testTag("mode_normal_button")
+                                ) {
+                                    Text("Normal")
+                                }
+
+                                OutlinedButton(
+                                    onClick = {
+                                        layoutMode = SplitLayoutHelper.MODE_SPLIT
+                                        splitLayout = SplitLayoutHelper.clampLayout(
+                                            splitLayout,
+                                            activeVideo.width,
+                                            activeVideo.height
+                                        )
+                                    },
+                                    colors = if (isSplitMode) {
+                                        ButtonDefaults.buttonColors(
+                                            containerColor = VnixPrimary,
+                                            contentColor = Color.White
+                                        )
+                                    } else {
+                                        ButtonDefaults.outlinedButtonColors()
+                                    },
+                                    border = BorderStroke(1.dp, if (isSplitMode) VnixPrimary else VnixBorder),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(48.dp)
+                                        .testTag("mode_split_button")
+                                ) {
+                                    Text("Rosto + jogo")
+                                }
+                            }
+
+                            if (isSplitMode) {
+                                // Select active box chip (Face = Blue, Game = Green)
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    FilterChip(
+                                        selected = selectedSplitBox == "face",
+                                        onClick = { selectedSplitBox = "face" },
+                                        label = { Text("Rosto (Azul)") },
+                                        colors = FilterChipDefaults.filterChipColors(
+                                            selectedContainerColor = VnixPrimary.copy(alpha = 0.28f),
+                                            selectedLabelColor = Color.White
+                                        ),
+                                        border = FilterChipDefaults.filterChipBorder(
+                                            enabled = true,
+                                            selected = selectedSplitBox == "face",
+                                            selectedBorderColor = VnixPrimary,
+                                            borderColor = VnixBorder
+                                        ),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .testTag("chip_edit_face")
+                                    )
+                                    FilterChip(
+                                        selected = selectedSplitBox == "game",
+                                        onClick = { selectedSplitBox = "game" },
+                                        label = { Text("Jogo (Verde)") },
+                                        colors = FilterChipDefaults.filterChipColors(
+                                            selectedContainerColor = VnixEmerald.copy(alpha = 0.28f),
+                                            selectedLabelColor = Color.White
+                                        ),
+                                        border = FilterChipDefaults.filterChipBorder(
+                                            enabled = true,
+                                            selected = selectedSplitBox == "game",
+                                            selectedBorderColor = VnixEmerald,
+                                            borderColor = VnixBorder
+                                        ),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .testTag("chip_edit_game")
                                     )
                                 }
-                                Switch(
-                                    checked = autoFollow,
-                                    onCheckedChange = { checked ->
-                                        autoFollow = checked
-                                        if (checked && uiState.activeTrack.isEmpty()) {
-                                            onRecalculateTrack(activeVideo.id, startSec, endSec)
-                                        }
-                                    }
+
+                                Text(
+                                    text = "Arraste a caixa selecionada sobre o vídeo ou use pinça com 2 dedos para redimensionar.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
-                            }
 
-                            OutlinedButton(
-                                onClick = { onRecalculateTrack(activeVideo.id, startSec, endSec) },
-                                enabled = !uiState.isTrackingMotion,
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Icon(Icons.Filled.AutoFixHigh, contentDescription = null, modifier = Modifier.size(17.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text("Recalcular Rastreamento de Movimento")
-                            }
+                                // Box Size Slider & Face Height Ratio Slider
+                                val editingFace = selectedSplitBox == "face"
+                                val maxBoxW = SplitLayoutHelper.maxWidthForBox(
+                                    isFace = editingFace,
+                                    faceRatio = clampedSplit.faceRatio,
+                                    srcW = activeVideo.width,
+                                    srcH = activeVideo.height
+                                )
+                                val minBoxW = if (editingFace) 0.10f.coerceAtMost(maxBoxW) else 0.12f.coerceAtMost(maxBoxW)
+                                val currentBoxW = (if (editingFace) clampedSplit.faceW else clampedSplit.gameW)
+                                    .coerceIn(minBoxW, maxBoxW)
 
-                            Column(modifier = Modifier.fillMaxWidth()) {
-                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                    Text("Zoom", style = MaterialTheme.typography.bodySmall)
-                                    Text("${"%.2f".format(zoom)}x", style = MaterialTheme.typography.labelMedium, color = VnixCyan)
+                                Column(modifier = Modifier.fillMaxWidth()) {
+                                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                        Text(
+                                            text = if (editingFace) "Tamanho da caixa (Rosto)" else "Tamanho da caixa (Jogo)",
+                                            style = MaterialTheme.typography.bodySmall
+                                        )
+                                        Text(
+                                            text = "${(currentBoxW * 100f).roundToInt()}%",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = if (editingFace) VnixPrimary else VnixEmerald
+                                        )
+                                    }
+                                    Slider(
+                                        value = currentBoxW,
+                                        onValueChange = { newW ->
+                                            val updated = if (editingFace) {
+                                                clampedSplit.copy(faceW = newW)
+                                            } else {
+                                                clampedSplit.copy(gameW = newW)
+                                            }
+                                            splitLayout = SplitLayoutHelper.clampLayout(
+                                                updated,
+                                                activeVideo.width,
+                                                activeVideo.height
+                                            )
+                                        },
+                                        valueRange = minBoxW..maxBoxW.coerceAtLeast(minBoxW + 0.01f),
+                                        modifier = Modifier.testTag("split_box_size_slider")
+                                    )
+
+                                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                        Text("Altura do rosto", style = MaterialTheme.typography.bodySmall)
+                                        Text(
+                                            text = "${(clampedSplit.faceRatio * 100f).roundToInt()}%",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = VnixPrimary
+                                        )
+                                    }
+                                    Slider(
+                                        value = clampedSplit.faceRatio.coerceIn(0.25f, 0.55f),
+                                        onValueChange = { newRatio ->
+                                            splitLayout = SplitLayoutHelper.clampLayout(
+                                                clampedSplit.copy(faceRatio = newRatio),
+                                                activeVideo.width,
+                                                activeVideo.height
+                                            )
+                                        },
+                                        valueRange = 0.25f..0.55f,
+                                        modifier = Modifier.testTag("split_face_ratio_slider")
+                                    )
                                 }
-                                Slider(value = zoom, onValueChange = { zoom = it }, valueRange = 1.0f..2.5f)
 
-                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                    Text("Posição Horizontal", style = MaterialTheme.typography.bodySmall)
-                                    Text("${(offsetX * 100).roundToInt()}%", style = MaterialTheme.typography.labelMedium, color = VnixCyan)
-                                }
-                                Slider(value = offsetX, onValueChange = { offsetX = it }, valueRange = -1f..1f)
+                                // Live Stacked 9:16 Preview Below (Face top, Game bottom)
+                                Text(
+                                    text = "Prévia 9:16 ao vivo (Rosto em cima + Jogo embaixo)",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Canvas(
+                                    modifier = Modifier
+                                        .width(198.dp)
+                                        .height(352.dp)
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .background(Color(0xFF030509))
+                                        .border(2.dp, VnixPrimary, RoundedCornerShape(14.dp))
+                                        .testTag("split_live_preview_canvas")
+                                ) {
+                                    val tick = previewTick
+                                    val outWInt = size.width.roundToInt().coerceAtLeast(1)
+                                    val outHInt = size.height.roundToInt().coerceAtLeast(2)
+                                    val splitY = (size.height * clampedSplit.faceRatio)
+                                        .roundToInt()
+                                        .coerceIn(1, outHInt - 1)
 
-                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                    Text("Posição Vertical", style = MaterialTheme.typography.bodySmall)
-                                    Text("${(offsetY * 100).roundToInt()}%", style = MaterialTheme.typography.labelMedium, color = VnixCyan)
+                                    if (tick >= 0 && textureView.isAvailable) {
+                                        val bmpW = previewBufferBitmap.width
+                                        val bmpH = previewBufferBitmap.height
+                                        val fRect = SplitLayoutHelper.faceRect(
+                                            clampedSplit,
+                                            activeVideo.width,
+                                            activeVideo.height
+                                        )
+                                        val gRect = SplitLayoutHelper.gameRect(
+                                            clampedSplit,
+                                            activeVideo.width,
+                                            activeVideo.height
+                                        )
+                                        val imgBitmap = previewBufferBitmap.asImageBitmap()
+
+                                        val fx = (fRect.left * bmpW).roundToInt().coerceIn(0, bmpW - 1)
+                                        val fy = (fRect.top * bmpH).roundToInt().coerceIn(0, bmpH - 1)
+                                        val fw = (fRect.width * bmpW).roundToInt().coerceIn(1, bmpW - fx)
+                                        val fh = (fRect.height * bmpH).roundToInt().coerceIn(1, bmpH - fy)
+                                        drawImage(
+                                            image = imgBitmap,
+                                            srcOffset = IntOffset(fx, fy),
+                                            srcSize = IntSize(fw, fh),
+                                            dstOffset = IntOffset.Zero,
+                                            dstSize = IntSize(outWInt, splitY)
+                                        )
+
+                                        val gx = (gRect.left * bmpW).roundToInt().coerceIn(0, bmpW - 1)
+                                        val gy = (gRect.top * bmpH).roundToInt().coerceIn(0, bmpH - 1)
+                                        val gw = (gRect.width * bmpW).roundToInt().coerceIn(1, bmpW - gx)
+                                        val gh = (gRect.height * bmpH).roundToInt().coerceIn(1, bmpH - gy)
+                                        drawImage(
+                                            image = imgBitmap,
+                                            srcOffset = IntOffset(gx, gy),
+                                            srcSize = IntSize(gw, gh),
+                                            dstOffset = IntOffset(0, splitY),
+                                            dstSize = IntSize(outWInt, outHInt - splitY)
+                                        )
+                                    }
+
+                                    drawLine(
+                                        color = Color.White.copy(alpha = 0.55f),
+                                        start = Offset(0f, splitY.toFloat()),
+                                        end = Offset(size.width, splitY.toFloat()),
+                                        strokeWidth = 2f
+                                    )
+                                    drawRect(
+                                        color = VnixPrimary.copy(alpha = 0.35f),
+                                        topLeft = Offset(0f, 0f),
+                                        size = Size(size.width, splitY.toFloat()),
+                                        style = Stroke(width = 2f)
+                                    )
+                                    drawRect(
+                                        color = VnixEmerald.copy(alpha = 0.35f),
+                                        topLeft = Offset(0f, splitY.toFloat()),
+                                        size = Size(size.width, size.height - splitY.toFloat()),
+                                        style = Stroke(width = 2f)
+                                    )
                                 }
-                                Slider(value = offsetY, onValueChange = { offsetY = it }, valueRange = -1f..1f)
+                            } else {
+                                // Normal Mode: preserve exact existing interactive 9:16 preview & controls
+                                Canvas(
+                                    modifier = Modifier
+                                        .width(198.dp)
+                                        .height(352.dp)
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .background(Color(0xFF030509))
+                                        .border(2.dp, VnixCyan, RoundedCornerShape(14.dp))
+                                        .pointerInput(Unit) {
+                                            detectDragGestures { change, dragAmount ->
+                                                change.consume()
+                                                offsetX = (offsetX - (dragAmount.x / size.width) * 1.4f).coerceIn(-1f, 1f)
+                                                offsetY = (offsetY - (dragAmount.y / size.height) * 1.4f).coerceIn(-1f, 1f)
+                                            }
+                                        }
+                                ) {
+                                    val tick = previewTick
+                                    if (tick >= 0 && textureView.isAvailable) {
+                                        val bmpW = previewBufferBitmap.width
+                                        val bmpH = previewBufferBitmap.height
+                                        val bmpBox = MotionTracker.computeCropBox(bmpW, bmpH, zoom)
+                                        val (sx, sy) = MotionTracker.cropXYFromFocus(
+                                            bmpW,
+                                            bmpH,
+                                            bmpBox.cropWidth,
+                                            bmpBox.cropHeight,
+                                            focusPair.first,
+                                            focusPair.second
+                                        )
+                                        drawImage(
+                                            image = previewBufferBitmap.asImageBitmap(),
+                                            srcOffset = IntOffset(sx, sy),
+                                            srcSize = IntSize(bmpBox.cropWidth, bmpBox.cropHeight),
+                                            dstOffset = IntOffset.Zero,
+                                            dstSize = IntSize(size.width.roundToInt(), size.height.roundToInt())
+                                        )
+                                    }
+                                    drawRect(
+                                        color = Color.White.copy(alpha = 0.18f),
+                                        topLeft = Offset(12f, 36f),
+                                        size = Size(size.width - 24f, size.height - 96f),
+                                        style = Stroke(width = 1.5f)
+                                    )
+                                }
+
+                                Text(
+                                    text = "Arraste sobre a prévia 9:16 para ajustar o enquadramento",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(VnixBg)
+                                        .border(1.dp, VnixBorder, RoundedCornerShape(10.dp))
+                                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text("Acompanhamento Automático", style = MaterialTheme.typography.titleSmall)
+                                        Text(
+                                            "Segue movimento principal automaticamente",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    Switch(
+                                        checked = autoFollow,
+                                        onCheckedChange = { checked ->
+                                            autoFollow = checked
+                                            if (checked && uiState.activeTrack.isEmpty()) {
+                                                onRecalculateTrack(activeVideo.id, startSec, endSec)
+                                            }
+                                        }
+                                    )
+                                }
+
+                                OutlinedButton(
+                                    onClick = { onRecalculateTrack(activeVideo.id, startSec, endSec) },
+                                    enabled = !uiState.isTrackingMotion,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Icon(Icons.Filled.AutoFixHigh, contentDescription = null, modifier = Modifier.size(17.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Recalcular Rastreamento de Movimento")
+                                }
+
+                                Column(modifier = Modifier.fillMaxWidth()) {
+                                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                        Text("Zoom", style = MaterialTheme.typography.bodySmall)
+                                        Text("${"%.2f".format(zoom)}x", style = MaterialTheme.typography.labelMedium, color = VnixCyan)
+                                    }
+                                    Slider(value = zoom, onValueChange = { zoom = it }, valueRange = 1.0f..2.5f)
+
+                                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                        Text("Posição Horizontal", style = MaterialTheme.typography.bodySmall)
+                                        Text("${(offsetX * 100).roundToInt()}%", style = MaterialTheme.typography.labelMedium, color = VnixCyan)
+                                    }
+                                    Slider(value = offsetX, onValueChange = { offsetX = it }, valueRange = -1f..1f)
+
+                                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                        Text("Posição Vertical", style = MaterialTheme.typography.bodySmall)
+                                        Text("${(offsetY * 100).roundToInt()}%", style = MaterialTheme.typography.labelMedium, color = VnixCyan)
+                                    }
+                                    Slider(value = offsetY, onValueChange = { offsetY = it }, valueRange = -1f..1f)
+                                }
                             }
 
                             Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -783,9 +1186,17 @@ fun EditorScreen(
                             ) {
                                 OutlinedButton(
                                     onClick = {
-                                        zoom = 1.0f
-                                        offsetX = 0f
-                                        offsetY = 0f
+                                        if (isSplitMode) {
+                                            splitLayout = SplitLayoutHelper.clampLayout(
+                                                SplitLayout(),
+                                                activeVideo.width,
+                                                activeVideo.height
+                                            )
+                                        } else {
+                                            zoom = 1.0f
+                                            offsetX = 0f
+                                            offsetY = 0f
+                                        }
                                     }
                                 ) {
                                     Icon(Icons.Filled.CenterFocusStrong, contentDescription = "Centralizar")
@@ -803,6 +1214,8 @@ fun EditorScreen(
                                             zoom,
                                             offsetX,
                                             offsetY,
+                                            layoutMode,
+                                            clampedSplit,
                                             exportPreset
                                         )
                                     },
@@ -840,4 +1253,63 @@ fun EditorScreen(
             }
         }
     }
+}
+
+private fun DrawScope.drawSplitOverlayBox(
+    rect: NormalizedCropRect,
+    label: String,
+    color: Color,
+    isSelected: Boolean,
+    textMeasurer: TextMeasurer
+) {
+    val rx = rect.left * size.width
+    val ry = rect.top * size.height
+    val rw = rect.width * size.width
+    val rh = rect.height * size.height
+
+    drawRect(
+        color = color.copy(alpha = if (isSelected) 0.16f else 0.06f),
+        topLeft = Offset(rx, ry),
+        size = Size(rw, rh)
+    )
+    drawRect(
+        color = color,
+        topLeft = Offset(rx, ry),
+        size = Size(rw, rh),
+        style = Stroke(width = if (isSelected) 5f else 2.5f)
+    )
+
+    if (isSelected) {
+        val r = 6.5f
+        drawCircle(color = color, radius = r, center = Offset(rx, ry))
+        drawCircle(color = color, radius = r, center = Offset(rx + rw, ry))
+        drawCircle(color = color, radius = r, center = Offset(rx, ry + rh))
+        drawCircle(color = color, radius = r, center = Offset(rx + rw, ry + rh))
+    }
+
+    val measured = textMeasurer.measure(
+        text = label,
+        style = TextStyle(
+            color = Color.White,
+            fontSize = 10.sp,
+            fontWeight = FontWeight.Bold
+        )
+    )
+    val padX = 6f
+    val padY = 3f
+    val pillW = measured.size.width + padX * 2f
+    val pillH = measured.size.height + padY * 2f
+    val pillX = (rx + 4f).coerceIn(0f, (size.width - pillW).coerceAtLeast(0f))
+    val pillY = (ry + 4f).coerceIn(0f, (size.height - pillH).coerceAtLeast(0f))
+
+    drawRoundRect(
+        color = color.copy(alpha = 0.9f),
+        topLeft = Offset(pillX, pillY),
+        size = Size(pillW, pillH),
+        cornerRadius = CornerRadius(6f, 6f)
+    )
+    drawText(
+        textLayoutResult = measured,
+        topLeft = Offset(pillX + padX, pillY + padY)
+    )
 }
