@@ -35,6 +35,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -502,13 +503,15 @@ private fun ExportPreviewDialog(
         }
     }
     var isPlaying by remember(export.id) { mutableStateOf(false) }
+    var isBuffering by remember(export.id) { mutableStateOf(true) }
+    var hasRenderedFirstFrame by remember(export.id) { mutableStateOf(false) }
     var posSec by remember(export.id) { mutableFloatStateOf(0f) }
     var totalDurSec by remember(export.id) { mutableFloatStateOf(export.durationSec.coerceAtLeast(1f)) }
     var previewError by remember(export.id) { mutableStateOf<String?>(null) }
 
     val player = remember(export.id) {
         val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(2500, 10_000, 400, 1000)
+            .setBufferDurationsMs(1500, 5000, 80, 150)
             .build()
         ExoPlayer.Builder(context)
             .setLoadControl(loadControl)
@@ -522,17 +525,26 @@ private fun ExportPreviewDialog(
                 }
                 override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {}
                 override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean = true
-                override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
+                override fun onSurfaceTextureUpdated(st: SurfaceTexture) {
+                    if (!hasRenderedFirstFrame) {
+                        hasRenderedFirstFrame = true
+                    }
+                }
             }
         }
     }
 
     LaunchedEffect(targetUri) {
         if (targetUri == null || !MediaProbe.isVideoUriReadable(context, targetUri)) {
+            isBuffering = false
             previewError = "O arquivo exportado não foi encontrado no armazenamento."
         } else {
             previewError = null
-            player.setVideoTextureView(textureView)
+            hasRenderedFirstFrame = false
+            isBuffering = true
+            if (textureView.isAvailable) {
+                player.setVideoTextureView(textureView)
+            }
             player.setMediaItem(MediaItem.fromUri(targetUri))
             player.repeatMode = Player.REPEAT_MODE_ONE
             player.prepare()
@@ -545,7 +557,15 @@ private fun ExportPreviewDialog(
             override fun onIsPlayingChanged(playing: Boolean) {
                 isPlaying = playing
             }
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                isBuffering = playbackState == Player.STATE_BUFFERING
+            }
+            override fun onRenderedFirstFrame() {
+                hasRenderedFirstFrame = true
+                isBuffering = false
+            }
             override fun onPlayerError(error: PlaybackException) {
+                isBuffering = false
                 previewError = "Não foi possível reproduzir (${error.errorCodeName})."
             }
         }
@@ -564,7 +584,7 @@ private fun ExportPreviewDialog(
                 totalDurSec = (durMs / 1000f).coerceAtLeast(0.5f)
             }
             posSec = (player.currentPosition.coerceAtLeast(0L) / 1000f).coerceIn(0f, totalDurSec)
-            kotlinx.coroutines.delay(120L)
+            kotlinx.coroutines.delay(100L)
         }
     }
 
@@ -607,13 +627,11 @@ private fun ExportPreviewDialog(
                     if (previewError == null) {
                         AndroidView(
                             factory = { textureView },
-                            update = { tv ->
-                                if (tv.isAvailable) {
-                                    player.setVideoTextureView(tv)
-                                }
-                            },
                             modifier = Modifier.fillMaxSize()
                         )
+                        if (isBuffering && !hasRenderedFirstFrame) {
+                            CircularProgressIndicator(color = VnixCyan)
+                        }
                     } else {
                         Text(
                             text = previewError ?: "",
@@ -625,37 +643,54 @@ private fun ExportPreviewDialog(
                 }
 
                 if (previewError == null) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        IconButton(
-                            onClick = { if (isPlaying) player.pause() else player.play() }
-                        ) {
-                            Icon(
-                                imageVector = if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                                contentDescription = if (isPlaying) "Pausar" else "Reproduzir",
-                                tint = VnixCyan
-                            )
+                    ExportPreviewControls(
+                        posProvider = { posSec },
+                        durProvider = { totalDurSec },
+                        isPlaying = isPlaying,
+                        onTogglePlay = { if (isPlaying) player.pause() else player.play() },
+                        onSeekTo = { v ->
+                            posSec = v
+                            player.seekTo((v * 1000f).toLong())
                         }
-                        Slider(
-                            value = posSec.coerceIn(0f, totalDurSec),
-                            onValueChange = { v ->
-                                posSec = v
-                                player.seekTo((v * 1000f).toLong())
-                            },
-                            valueRange = 0f..totalDurSec.coerceAtLeast(0.5f),
-                            modifier = Modifier.weight(1f)
-                        )
-                        Text(
-                            text = formatDurationSec(posSec),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = VnixCyan
-                        )
-                    }
+                    )
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun ExportPreviewControls(
+    posProvider: () -> Float,
+    durProvider: () -> Float,
+    isPlaying: Boolean,
+    onTogglePlay: () -> Unit,
+    onSeekTo: (Float) -> Unit
+) {
+    val dur = durProvider().coerceAtLeast(0.5f)
+    val pos = posProvider().coerceIn(0f, dur)
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        IconButton(onClick = onTogglePlay) {
+            Icon(
+                imageVector = if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                contentDescription = if (isPlaying) "Pausar" else "Reproduzir",
+                tint = VnixCyan
+            )
+        }
+        Slider(
+            value = pos,
+            onValueChange = onSeekTo,
+            valueRange = 0f..dur,
+            modifier = Modifier.weight(1f)
+        )
+        Text(
+            text = formatDurationSec(pos),
+            style = MaterialTheme.typography.labelSmall,
+            color = VnixCyan
+        )
     }
 }
