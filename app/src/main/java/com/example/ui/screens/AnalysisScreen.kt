@@ -61,6 +61,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.data.ClipEntity
+import com.example.model.AnalysisFocusMode
 import com.example.ui.VnixUiState
 import com.example.ui.components.ActivityTimelineCanvas
 import com.example.ui.components.MetricChip
@@ -78,7 +79,7 @@ import com.example.ui.theme.VnixPrimary
 fun AnalysisScreen(
     uiState: VnixUiState,
     onSelectVideo: (String) -> Unit,
-    onRunAnalysis: (videoId: String, silenceDb: Int, targetDurationSec: Int, maxClips: Int, exactDuration: Boolean) -> Unit,
+    onRunAnalysis: (videoId: String, silenceDb: Int, targetDurationSec: Int, maxClips: Int, exactDuration: Boolean, focusMode: AnalysisFocusMode) -> Unit,
     onToggleClipSelected: (String, Boolean) -> Unit,
     onSelectAllClips: (String, Boolean) -> Unit,
     onOpenClipInEditor: (String) -> Unit,
@@ -91,6 +92,7 @@ fun AnalysisScreen(
     var customDurText by remember(uiState.settings.targetClipDuration) { mutableStateOf(uiState.settings.targetClipDuration.toString()) }
     var exactDuration by remember(uiState.settings.exactClipDuration) { mutableStateOf(uiState.settings.exactClipDuration) }
     var maxClips by remember(uiState.settings.maxAutoClips) { mutableIntStateOf(uiState.settings.maxAutoClips) }
+    var focusMode by remember(uiState.settings.analysisFocus) { mutableStateOf(uiState.settings.analysisFocus) }
     var videoMenuExpanded by remember { mutableStateOf(false) }
 
     val videoClips = remember(uiState.clips, activeVideo?.id) {
@@ -268,13 +270,31 @@ fun AnalysisScreen(
                         )
                     }
 
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("Foco da Análise Inteligente", style = MaterialTheme.typography.bodySmall)
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            AnalysisFocusMode.entries.forEach { mode ->
+                                FilterChip(
+                                    selected = focusMode == mode,
+                                    onClick = { focusMode = mode },
+                                    label = { Text(mode.label) }
+                                )
+                            }
+                        }
+                        Text(
+                            text = focusMode.description,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+
                     Button(
                         onClick = {
                             if (activeVideo != null) {
                                 val resolvedDur = customDurText.toIntOrNull()?.coerceIn(5, 180) ?: targetDur
                                 targetDur = resolvedDur
                                 customDurText = resolvedDur.toString()
-                                onRunAnalysis(activeVideo.id, silenceDb, resolvedDur, maxClips, exactDuration)
+                                onRunAnalysis(activeVideo.id, silenceDb, resolvedDur, maxClips, exactDuration, focusMode)
                             }
                         },
                         enabled = activeVideo != null,
@@ -288,7 +308,7 @@ fun AnalysisScreen(
                     }
 
                     Text(
-                        text = "Nota técnica: combina energia RMS do áudio, picos sonoros, redução de silêncio, mudanças de cena e movimentação visual. Sem Whisper ou transcrição.",
+                        text = "Análise local por gancho inicial (3s), energia de fala, variação/clímax, silêncios e movimento visual — com duração exata preservada.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

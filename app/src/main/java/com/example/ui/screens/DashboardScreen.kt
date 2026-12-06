@@ -396,9 +396,6 @@ private fun VideoLibraryCard(
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     MetricChip("${video.width}x${video.height}", accentColor = VnixPrimary)
-                    if (video.source == "stream-url") {
-                        MetricChip("Stream", accentColor = VnixCyan)
-                    }
                     if (video.analyzed) {
                         MetricChip("Analisado", accentColor = VnixEmerald)
                     }

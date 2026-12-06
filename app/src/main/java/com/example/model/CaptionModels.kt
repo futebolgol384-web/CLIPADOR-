@@ -202,7 +202,7 @@ object CaptionStyleHelper {
             outlineWidth = style.outlineWidth.coerceIn(0f, 18f),
             bgAlpha = style.bgAlpha.coerceIn(0f, 0.98f),
             bgCornerRadius = style.bgCornerRadius.coerceIn(0f, 36f),
-            positionY = style.positionY.coerceIn(0.12f, 0.90f),
+            positionY = style.positionY.coerceIn(0.08f, 0.92f),
             maxWordsPerChunk = style.maxWordsPerChunk.coerceIn(1, 8)
         )
     }

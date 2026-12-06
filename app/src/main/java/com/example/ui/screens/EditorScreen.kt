@@ -1,6 +1,7 @@
 package com.example.ui.screens
 
 import android.graphics.Bitmap
+import android.graphics.SurfaceTexture
 import android.graphics.Typeface
 import android.net.Uri
 import android.view.TextureView
@@ -41,6 +42,7 @@ import androidx.compose.material.icons.filled.FastForward
 import androidx.compose.material.icons.filled.FastRewind
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.RocketLaunch
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.SkipNext
@@ -50,6 +52,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExposedDropdownMenuBox
@@ -102,6 +105,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
@@ -129,7 +133,9 @@ import com.example.ui.theme.VnixCoral
 import com.example.ui.theme.VnixCyan
 import com.example.ui.theme.VnixEmerald
 import com.example.ui.theme.VnixPrimary
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlin.math.hypot
 import kotlin.math.roundToInt
@@ -269,6 +275,10 @@ fun EditorScreen(
     var currentTimeSec by remember { mutableFloatStateOf(startSec) }
     var segmentPlayActive by remember { mutableStateOf(false) }
     var loopSegment by remember { mutableStateOf(false) }
+    var playerError by remember(activeVideo?.uriString) { mutableStateOf<String?>(null) }
+    var isBuffering by remember(activeVideo?.uriString) { mutableStateOf(false) }
+    var hasRenderedFirstFrame by remember(activeVideo?.uriString) { mutableStateOf(false) }
+    var reloadNonce by remember { mutableIntStateOf(0) }
 
     val isLiteMode = uiState.settings.liteMode
     val exoPlayer = remember(context) {
@@ -279,9 +289,6 @@ fun EditorScreen(
             .setLoadControl(loadControl)
             .build()
     }
-    val textureView = remember(context) {
-        TextureView(context)
-    }
     val previewBufferBitmap = remember(isLiteMode) {
         val w = if (isLiteMode) 240 else 320
         val h = if (isLiteMode) 135 else 180
@@ -291,6 +298,27 @@ fun EditorScreen(
         previewBufferBitmap.asImageBitmap()
     }
     var previewTick by remember { mutableIntStateOf(0) }
+    var pendingCaptureCount by remember { mutableIntStateOf(0) }
+
+    val textureView = remember(context, exoPlayer) {
+        TextureView(context).apply {
+            surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
+                    exoPlayer.setVideoTextureView(this@apply)
+                    pendingCaptureCount = 2
+                }
+                override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) {
+                    pendingCaptureCount = 2
+                }
+                override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean = true
+                override fun onSurfaceTextureUpdated(surface: SurfaceTexture) {
+                    if (!hasRenderedFirstFrame) {
+                        hasRenderedFirstFrame = true
+                    }
+                }
+            }
+        }
+    }
 
     DisposableEffect(previewBufferBitmap) {
         onDispose {
@@ -298,10 +326,43 @@ fun EditorScreen(
         }
     }
 
-    DisposableEffect(exoPlayer) {
+    DisposableEffect(exoPlayer, previewBufferBitmap) {
+        val captureNow = {
+            if (textureView.isAvailable && textureView.width > 0 && textureView.height > 0 && !previewBufferBitmap.isRecycled) {
+                runCatching {
+                    textureView.getBitmap(previewBufferBitmap)
+                    previewTick++
+                }
+            }
+        }
         val listener = object : Player.Listener {
             override fun onIsPlayingChanged(playing: Boolean) {
                 isPlaying = playing
+                if (!playing && hasRenderedFirstFrame) {
+                    pendingCaptureCount = 2
+                }
+            }
+
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                isBuffering = playbackState == Player.STATE_BUFFERING
+                if (playbackState == Player.STATE_READY) {
+                    playerError = null
+                    pendingCaptureCount = 3
+                    textureView.post { captureNow() }
+                }
+            }
+
+            override fun onRenderedFirstFrame() {
+                hasRenderedFirstFrame = true
+                playerError = null
+                pendingCaptureCount = 2
+                textureView.post { captureNow() }
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                isBuffering = false
+                isPlaying = false
+                playerError = "Não foi possível abrir este vídeo (${error.errorCodeName}). Toque em Recarregar ou reimporte o vídeo."
             }
         }
         exoPlayer.addListener(listener)
@@ -313,21 +374,40 @@ fun EditorScreen(
         }
     }
 
-    LaunchedEffect(activeVideo?.uriString) {
+    LaunchedEffect(activeVideo?.uriString, reloadNonce) {
         if (activeVideo != null) {
-            exoPlayer.setMediaItem(MediaProbe.buildMediaItem(Uri.parse(activeVideo.uriString)))
-            exoPlayer.prepare()
-            exoPlayer.seekTo((startSec * 1000f).toLong())
-            currentTimeSec = startSec
+            playerError = null
+            hasRenderedFirstFrame = false
+            isBuffering = true
+            val uri = Uri.parse(activeVideo.uriString)
+            val readable = withContext(Dispatchers.IO) {
+                MediaProbe.isVideoUriReadable(context, uri)
+            }
+            if (!readable) {
+                isBuffering = false
+                exoPlayer.clearMediaItems()
+                playerError = "O acesso a este vídeo expirou ao reiniciar o app. Reimporte o vídeo na aba Importar."
+            } else {
+                exoPlayer.setVideoTextureView(textureView)
+                exoPlayer.setMediaItem(MediaProbe.buildMediaItem(uri))
+                exoPlayer.prepare()
+                exoPlayer.seekTo((startSec * 1000f).toLong())
+                currentTimeSec = startSec
+                pendingCaptureCount = 3
+            }
         } else {
+            playerError = null
+            hasRenderedFirstFrame = false
+            isBuffering = false
             exoPlayer.clearMediaItems()
         }
     }
 
     LaunchedEffect(activeClip?.id) {
-        if (activeClip != null) {
+        if (activeClip != null && playerError == null) {
             exoPlayer.seekTo((activeClip.startSec * 1000f).toLong())
             currentTimeSec = activeClip.startSec
+            pendingCaptureCount = 3
             if (activeClip.layoutMode != SplitLayoutHelper.MODE_SPLIT &&
                 activeClip.autoFollow &&
                 uiState.activeTrack.isEmpty() &&
@@ -339,13 +419,13 @@ fun EditorScreen(
     }
 
     // Poll player position & refresh live 9:16 portrait preview (idle-zero GPU readback when paused)
-    LaunchedEffect(activeVideo?.id, isPlaying, isLiteMode, previewBufferBitmap) {
+    LaunchedEffect(activeVideo?.id, isPlaying, isLiteMode, previewBufferBitmap, playerError) {
         var lastPosMs = -1L
-        var settleFrames = 2
+        val safeDurSec = activeVideo?.durationSec?.coerceAtLeast(0.5f) ?: 1f
         while (true) {
-            if (activeVideo != null) {
+            if (activeVideo != null && playerError == null) {
                 val posMs = exoPlayer.currentPosition.coerceAtLeast(0L)
-                val posSec = (posMs / 1000f).coerceIn(0f, activeVideo.durationSec)
+                val posSec = (posMs / 1000f).coerceIn(0f, safeDurSec)
                 if (kotlin.math.abs(currentTimeSec - posSec) > 0.02f) {
                     currentTimeSec = posSec
                 }
@@ -358,14 +438,17 @@ fun EditorScreen(
                     }
                 }
                 if (posMs != lastPosMs) {
-                    settleFrames = 2
                     lastPosMs = posMs
+                    if (hasRenderedFirstFrame) {
+                        pendingCaptureCount = maxOf(pendingCaptureCount, 2)
+                    }
                 }
-                val shouldCapture = isPlaying || settleFrames > 0 || previewTick == 0
-                if (shouldCapture && textureView.isAvailable && textureView.width > 0 && textureView.height > 0) {
+                val isReadyOrFrame = hasRenderedFirstFrame || exoPlayer.playbackState == Player.STATE_READY
+                val shouldCapture = isReadyOrFrame && (isPlaying || pendingCaptureCount > 0)
+                if (shouldCapture && textureView.isAvailable && textureView.width > 0 && textureView.height > 0 && !previewBufferBitmap.isRecycled) {
                     runCatching {
                         textureView.getBitmap(previewBufferBitmap)
-                        if (settleFrames > 0) settleFrames--
+                        if (pendingCaptureCount > 0) pendingCaptureCount--
                         previewTick++
                     }
                 }
@@ -374,7 +457,7 @@ fun EditorScreen(
                 when {
                     isPlaying && isLiteMode -> 85L
                     isPlaying -> 66L
-                    else -> 180L
+                    else -> 160L
                 }
             )
         }
@@ -538,15 +621,10 @@ fun EditorScreen(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text("Player e Corte Preciso", style = MaterialTheme.typography.titleMedium)
-                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    if (activeVideo.source == "stream-url") {
-                                        MetricChip("Stream", accentColor = VnixEmerald)
-                                    }
-                                    MetricChip(
-                                        "${formatDurationSec(currentTimeSec)} / ${formatDurationSec(activeVideo.durationSec)}",
-                                        accentColor = VnixCyan
-                                    )
-                                }
+                                MetricChip(
+                                    "${formatDurationSec(currentTimeSec)} / ${formatDurationSec(activeVideo.durationSec)}",
+                                    accentColor = VnixCyan
+                                )
                             }
 
                             // Source Video Stage + Live Crop Overlay (Normal or Rosto + jogo)
@@ -611,6 +689,11 @@ fun EditorScreen(
                             ) {
                                 AndroidView(
                                     factory = { textureView },
+                                    update = { tv ->
+                                        if (tv.isAvailable && !hasRenderedFirstFrame) {
+                                            exoPlayer.setVideoTextureView(tv)
+                                        }
+                                    },
                                     modifier = Modifier.fillMaxSize()
                                 )
                                 Canvas(
@@ -673,17 +756,43 @@ fun EditorScreen(
                                         )
                                     }
                                 }
+                                if (isBuffering && !hasRenderedFirstFrame && playerError == null) {
+                                    CircularProgressIndicator(color = VnixCyan)
+                                }
+                                if (playerError != null) {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .background(Color(0xDD070A12))
+                                            .padding(16.dp),
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.Center
+                                    ) {
+                                        Text(
+                                            text = playerError ?: "",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = VnixCoral
+                                        )
+                                        Spacer(Modifier.height(10.dp))
+                                        OutlinedButton(onClick = { reloadNonce++ }) {
+                                            Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                                            Spacer(Modifier.width(6.dp))
+                                            Text("Recarregar Vídeo")
+                                        }
+                                    }
+                                }
                             }
 
                             // Scrubber + Selection Range Bar
+                            val safeDurationSec = activeVideo.durationSec.coerceAtLeast(0.5f)
                             Slider(
-                                value = currentTimeSec.coerceIn(0f, activeVideo.durationSec),
+                                value = currentTimeSec.coerceIn(0f, safeDurationSec),
                                 onValueChange = { v ->
                                     segmentPlayActive = false
                                     currentTimeSec = v
                                     exoPlayer.seekTo((v * 1000f).toLong())
                                 },
-                                valueRange = 0f..activeVideo.durationSec.coerceAtLeast(0.5f)
+                                valueRange = 0f..safeDurationSec
                             )
 
                             Box(
@@ -1215,11 +1324,12 @@ fun EditorScreen(
                                     previewImageBitmap = previewImageBitmap,
                                     previewBufferWidth = previewBufferBitmap.width,
                                     previewBufferHeight = previewBufferBitmap.height,
-                                    isTextureAvailableProvider = { textureView.isAvailable },
+                                    isTextureAvailableProvider = { textureView.isAvailable && hasRenderedFirstFrame },
                                     clampedSplit = clampedSplit,
                                     videoWidth = activeVideo.width,
                                     videoHeight = activeVideo.height,
-                                    relTimeSec = (currentTimeSec - startSec).coerceAtLeast(0f),
+                                    relTimeProvider = { (currentTimeSec - startSec).coerceAtLeast(0f) },
+                                    isPlaying = isPlaying,
                                     captions = captions,
                                     captionStyle = captionStyle,
                                     captionTypeface = captionTypeface
@@ -1231,11 +1341,12 @@ fun EditorScreen(
                                     previewImageBitmap = previewImageBitmap,
                                     previewBufferWidth = previewBufferBitmap.width,
                                     previewBufferHeight = previewBufferBitmap.height,
-                                    isTextureAvailableProvider = { textureView.isAvailable },
+                                    isTextureAvailableProvider = { textureView.isAvailable && hasRenderedFirstFrame },
                                     zoom = zoom,
                                     focusX = focusPair.first,
                                     focusY = focusPair.second,
-                                    relTimeSec = (currentTimeSec - startSec).coerceAtLeast(0f),
+                                    relTimeProvider = { (currentTimeSec - startSec).coerceAtLeast(0f) },
+                                    isPlaying = isPlaying,
                                     captions = captions,
                                     captionStyle = captionStyle,
                                     captionTypeface = captionTypeface,
@@ -1315,10 +1426,10 @@ fun EditorScreen(
                                 captions = captions,
                                 captionStyle = captionStyle,
                                 clipDurationSec = (endSec - startSec).coerceAtLeast(0.5f),
-                                currentRelTimeSec = (currentTimeSec - startSec).coerceAtLeast(0f),
+                                currentRelTimeProvider = { (currentTimeSec - startSec).coerceAtLeast(0f) },
                                 isBusy = uiState.isTrackingMotion,
                                 aiNotice = aiCaptionNotice,
-                                onStyleChange = { captionStyle = it },
+                                onStyleChange = { captionStyle = CaptionStyleHelper.clampStyle(it) },
                                 onCaptionsChange = { captions = it },
                                 onDetectSpeechSlots = {
                                     aiCaptionNotice = null
@@ -1550,7 +1661,8 @@ private fun SplitPortraitPreviewCanvas(
     clampedSplit: SplitLayout,
     videoWidth: Int,
     videoHeight: Int,
-    relTimeSec: Float,
+    relTimeProvider: () -> Float,
+    isPlaying: Boolean,
     captions: List<CaptionSegment>,
     captionStyle: CaptionStyle,
     captionTypeface: Typeface
@@ -1571,7 +1683,7 @@ private fun SplitPortraitPreviewCanvas(
             .roundToInt()
             .coerceIn(1, outHInt - 1)
 
-        if (tick >= 0 && isTextureAvailableProvider()) {
+        if (tick > 0 && isTextureAvailableProvider()) {
             val fRect = SplitLayoutHelper.effectiveFaceSampleRect(
                 clampedSplit,
                 videoWidth,
@@ -1626,7 +1738,7 @@ private fun SplitPortraitPreviewCanvas(
             size = Size(size.width, size.height - splitY.toFloat()),
             style = Stroke(width = 2f)
         )
-        val capState = CaptionRenderer.resolveActiveState(captions, relTimeSec, captionStyle)
+        val capState = CaptionRenderer.resolvePreviewState(captions, relTimeProvider(), captionStyle, isPlaying)
         if (capState != null) {
             drawIntoCanvas { canvas ->
                 CaptionRenderer.drawCaptionOnCanvas(
@@ -1652,7 +1764,8 @@ private fun NormalPortraitPreviewCanvas(
     zoom: Float,
     focusX: Float,
     focusY: Float,
-    relTimeSec: Float,
+    relTimeProvider: () -> Float,
+    isPlaying: Boolean,
     captions: List<CaptionSegment>,
     captionStyle: CaptionStyle,
     captionTypeface: Typeface,
@@ -1673,7 +1786,7 @@ private fun NormalPortraitPreviewCanvas(
             }
     ) {
         val tick = previewTickProvider()
-        if (tick >= 0 && isTextureAvailableProvider()) {
+        if (tick > 0 && isTextureAvailableProvider()) {
             val bmpBox = MotionTracker.computeCropBox(previewBufferWidth, previewBufferHeight, zoom)
             val (sx, sy) = MotionTracker.cropXYFromFocus(
                 previewBufferWidth,
@@ -1697,7 +1810,7 @@ private fun NormalPortraitPreviewCanvas(
             size = Size(size.width - 24f, size.height - 96f),
             style = Stroke(width = 1.5f)
         )
-        val capState = CaptionRenderer.resolveActiveState(captions, relTimeSec, captionStyle)
+        val capState = CaptionRenderer.resolvePreviewState(captions, relTimeProvider(), captionStyle, isPlaying)
         if (capState != null) {
             drawIntoCanvas { canvas ->
                 CaptionRenderer.drawCaptionOnCanvas(

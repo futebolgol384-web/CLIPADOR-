@@ -101,6 +101,20 @@ enum class EncodeQualityPreset(
     }
 }
 
+enum class AnalysisFocusMode(
+    val id: String,
+    val label: String,
+    val description: String
+) {
+    BALANCED("balanced", "Equilibrado", "Combina fala, picos de áudio, ação visual e ganchos"),
+    SPEECH("speech", "Foco em Fala / Humor", "Prioriza conversas claras, risadas, reações e ganchos iniciais"),
+    ACTION("action", "Foco em Ação / Jogo", "Prioriza movimentação rápida, cortes de cena e clímax visual");
+
+    companion object {
+        fun fromId(id: String): AnalysisFocusMode = entries.firstOrNull { it.id == id } ?: BALANCED
+    }
+}
+
 data class StudioSettings(
     val encodePreset: EncodeQualityPreset = EncodeQualityPreset.BALANCED,
     val defaultResolution: VideoResolution = VideoResolution.HD_720,
@@ -109,6 +123,7 @@ data class StudioSettings(
     val targetClipDuration: Int = 30,
     val exactClipDuration: Boolean = true,
     val maxAutoClips: Int = 8,
+    val analysisFocus: AnalysisFocusMode = AnalysisFocusMode.BALANCED,
     val autoSaveGallery: Boolean = true,
     val liteMode: Boolean = false
 )

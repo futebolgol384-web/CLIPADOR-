@@ -9,6 +9,7 @@ import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.model.AnalysisFocusMode
 import com.example.model.EncodeQualityPreset
 import com.example.model.StudioSettings
 import com.example.model.VideoResolution
@@ -28,6 +29,7 @@ class SettingsRepository(private val context: Context) {
         val TARGET_DURATION = intPreferencesKey("target_clip_duration")
         val EXACT_DURATION = booleanPreferencesKey("exact_clip_duration")
         val MAX_AUTO_CLIPS = intPreferencesKey("max_auto_clips")
+        val ANALYSIS_FOCUS = stringPreferencesKey("analysis_focus")
         val AUTO_SAVE_GALLERY = booleanPreferencesKey("auto_save_gallery")
         val LITE_MODE = booleanPreferencesKey("lite_mode")
     }
@@ -41,6 +43,7 @@ class SettingsRepository(private val context: Context) {
             targetClipDuration = (prefs[Keys.TARGET_DURATION] ?: 30).coerceIn(5, 180),
             exactClipDuration = prefs[Keys.EXACT_DURATION] ?: true,
             maxAutoClips = (prefs[Keys.MAX_AUTO_CLIPS] ?: 8).coerceIn(1, 20),
+            analysisFocus = AnalysisFocusMode.fromId(prefs[Keys.ANALYSIS_FOCUS] ?: "balanced"),
             autoSaveGallery = prefs[Keys.AUTO_SAVE_GALLERY] ?: true,
             liteMode = prefs[Keys.LITE_MODE] ?: false
         )
@@ -57,6 +60,7 @@ class SettingsRepository(private val context: Context) {
             prefs[Keys.TARGET_DURATION] = settings.targetClipDuration.coerceIn(5, 180)
             prefs[Keys.EXACT_DURATION] = settings.exactClipDuration
             prefs[Keys.MAX_AUTO_CLIPS] = settings.maxAutoClips.coerceIn(1, 20)
+            prefs[Keys.ANALYSIS_FOCUS] = settings.analysisFocus.id
             prefs[Keys.AUTO_SAVE_GALLERY] = settings.autoSaveGallery
             prefs[Keys.LITE_MODE] = settings.liteMode
         }

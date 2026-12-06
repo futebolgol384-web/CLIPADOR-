@@ -5,6 +5,7 @@ import com.example.engine.MotionTracker
 import com.example.engine.SignalAnalyzer
 import com.example.media.CaptionRenderer
 import com.example.media.MediaProbe
+import com.example.model.AnalysisFocusMode
 import com.example.model.CaptionFontOption
 import com.example.model.CaptionPreset
 import com.example.model.CaptionSegment
@@ -262,13 +263,21 @@ class VnixEngineUnitTest {
             CaptionPreset.VIRAL_NEON.style.copy(fontSizeSp = 200f, positionY = 2f)
         )
         assertEquals(76f, style.fontSizeSp, 0.01f)
-        assertEquals(0.90f, style.positionY, 0.01f)
+        assertEquals(0.92f, style.positionY, 0.01f)
         assertEquals(CaptionFontOption.MONTSERRAT.id, style.fontId)
+
+        val topClamped = CaptionStyleHelper.clampStyle(style.copy(positionY = 0.01f))
+        assertEquals(0.08f, topClamped.positionY, 0.01f)
 
         val segs = listOf(
             CaptionSegment("1", startSec = 1.0f, endSec = 4.0f, text = "Primeira Segunda Terceira")
         )
         assertEquals(null, CaptionRenderer.resolveActiveState(segs, 0.5f, style))
+        // When paused in a gap or at 0.0s, resolvePreviewState keeps caption visible for editing
+        val pausedFallback = CaptionRenderer.resolvePreviewState(segs, 0.5f, topClamped, isPlaying = false)
+        assertEquals(0, pausedFallback?.segmentIndex)
+        assertEquals(null, CaptionRenderer.resolvePreviewState(segs, 0.5f, topClamped, isPlaying = true))
+
         val early = CaptionRenderer.resolveActiveState(segs, 1.2f, style)
         assertEquals(0, early?.activeWordIndex)
         val mid = CaptionRenderer.resolveActiveState(segs, 2.5f, style)
@@ -355,5 +364,57 @@ class VnixEngineUnitTest {
         assertEquals(VideoResolution.SD_540, res540)
         assertEquals(540, res540.width)
         assertEquals(960, res540.height)
+    }
+
+    @Test
+    fun scoreCandidateWindows_speechFocusPrefersStrongOpeningHook() {
+        val dur = 80f
+        val n = 80
+        val rms = FloatArray(n) { -44f }
+        val peak = FloatArray(n) { -38f }
+        val silence = FloatArray(n) { 0.85f }
+        val motion = FloatArray(n) { 0.15f }
+        val scenes = FloatArray(n) { 0f }
+
+        // Window B (dead-air intro then loud late): 10..30s
+        for (i in 18..30) {
+            rms[i] = -12f
+            peak[i] = -3f
+            silence[i] = 0f
+            motion[i] = 0.3f
+        }
+
+        // Window A (immediate crisp speech hook + steady dialogue): 45..65s
+        for (i in 45..65) {
+            rms[i] = -11f
+            peak[i] = -2f
+            silence[i] = 0f
+            motion[i] = 0.45f
+        }
+        scenes[45] = 1f
+
+        val clips = SignalAnalyzer.scoreCandidateWindows(
+            durationSec = dur,
+            rmsSec = rms,
+            peakSec = peak,
+            silenceSec = silence,
+            sceneBins = scenes,
+            motionSec = motion,
+            silenceIntervals = listOf(SilenceInterval(0f, 17.5f), SilenceInterval(31f, 44.5f)),
+            sceneEvents = listOf(SceneEvent(45f, 0.8f)),
+            rmsLow = -44f,
+            rmsSpan = 33f,
+            motHigh = 0.5f,
+            hasAudio = true,
+            targetDur = 20,
+            maxClips = 3,
+            exactDuration = true,
+            focusMode = AnalysisFocusMode.SPEECH
+        )
+
+        assertTrue(clips.isNotEmpty())
+        val top = clips.maxBy { it.score }
+        assertTrue("Expected top clip around 43..47s hook, got ${top.startSec}", top.startSec in 42f..48f)
+        assertEquals(20.0f, top.endSec - top.startSec, 0.1f)
     }
 }

@@ -158,6 +158,52 @@ object MediaProbe {
         }
     }
 
+    fun isVideoUriReadable(context: Context, uri: Uri): Boolean {
+        if (isRemoteStreamUrl(uri.toString())) return true
+        if (uri.scheme == "file") {
+            val path = uri.path ?: return false
+            return File(path).let { it.exists() && it.canRead() && it.length() > 0L }
+        }
+        return runCatching {
+            context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { afd ->
+                afd.length != 0L
+            } ?: false
+        }.getOrDefault(false)
+    }
+
+    private fun hasPersistedReadPermission(context: Context, uri: Uri): Boolean {
+        return runCatching {
+            context.contentResolver.persistedUriPermissions.any {
+                it.uri == uri && it.isReadPermission
+            }
+        }.getOrDefault(false)
+    }
+
+    private fun copyContentUriToAppStorage(context: Context, uri: Uri, videoId: String): Uri? {
+        val dir = File(context.filesDir, "imported_videos").apply { mkdirs() }
+        val target = File(dir, "$videoId.mp4")
+        return runCatching {
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                FileOutputStream(target).use { output ->
+                    val buffer = ByteArray(128 * 1024)
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read <= 0) break
+                        output.write(buffer, 0, read)
+                    }
+                    output.flush()
+                }
+            } ?: return null
+            if (target.exists() && target.length() > 0L) Uri.fromFile(target) else {
+                target.delete()
+                null
+            }
+        }.getOrElse {
+            target.delete()
+            null
+        }
+    }
+
     suspend fun probeAndCreateVideo(
         context: Context,
         uri: Uri,
@@ -168,6 +214,7 @@ object MediaProbe {
             return@withContext probeAndCreateRemoteStreamVideo(context, uri, source, customTitle)
         }
 
+        val id = UUID.randomUUID().toString().replace("-", "").take(10)
         val resolver = context.contentResolver
         var displayName = customTitle?.trim()?.takeIf { it.isNotBlank() }
             ?: "video_${System.currentTimeMillis().toString().takeLast(5)}.mp4"
@@ -200,6 +247,22 @@ object MediaProbe {
             }
         }
 
+        // Persist permission if possible; if Android revokes temporary grants on restart (e.g. Share or Picker),
+        // copy into internal studio storage so clips never go black after restarting the app.
+        if (uri.scheme == "content") {
+            runCatching {
+                resolver.takePersistableUriPermission(
+                    uri,
+                    android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            }
+        }
+        val durableUri = if (uri.scheme == "content" && !hasPersistedReadPermission(context, uri)) {
+            copyContentUriToAppStorage(context, uri, id) ?: uri
+        } else {
+            uri
+        }
+
         val retriever = MediaMetadataRetriever()
         var width = 0
         var height = 0
@@ -209,7 +272,7 @@ object MediaProbe {
         var fps = 30f
 
         try {
-            retriever.setDataSource(context, uri)
+            retriever.setDataSource(context, durableUri)
             val durMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
             durationSec = (durMs / 1000f).coerceAtLeast(0f)
             val rawW = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
@@ -237,7 +300,7 @@ object MediaProbe {
         // Read exact FPS from MediaExtractor if available
         val extractor = MediaExtractor()
         try {
-            extractor.setDataSource(context, uri, null)
+            extractor.setDataSource(context, durableUri, null)
             for (i in 0 until extractor.trackCount) {
                 val fmt = extractor.getTrackFormat(i)
                 val mime = fmt.getString(MediaFormat.KEY_MIME) ?: ""
@@ -253,13 +316,12 @@ object MediaProbe {
             runCatching { extractor.release() }
         }
 
-        val id = UUID.randomUUID().toString().replace("-", "").take(10)
-        val thumbPath = generateThumbnail(context, uri, id, durationSec)
+        val thumbPath = generateThumbnail(context, durableUri, id, durationSec)
 
         VideoEntity(
             id = id,
             name = displayName,
-            uriString = uri.toString(),
+            uriString = durableUri.toString(),
             source = source,
             width = width,
             height = height,

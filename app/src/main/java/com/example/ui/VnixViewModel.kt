@@ -24,6 +24,7 @@ import com.example.engine.PlaceholderCaptionAiGenerator
 import com.example.engine.SignalAnalyzer
 import com.example.media.MediaProbe
 import com.example.media.VideoExporter
+import com.example.model.AnalysisFocusMode
 import com.example.model.AnalysisResultData
 import com.example.model.CaptionSegment
 import com.example.model.CaptionStyle
@@ -242,33 +243,20 @@ class VnixViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun importStreamUrl(rawUrl: String, customTitle: String? = null) {
-        val validated = MediaProbe.validateStreamUrl(rawUrl).getOrElse { err ->
-            emitToast(err.message ?: "Link de stream inválido.", isError = true)
-            return
-        }
-        enqueueJob(JobKind.IMPORT, "Conectar stream") { jobId ->
-            updateJob(jobId, progress = 20, message = "Lendo stream sem baixar vídeo...")
-            val video = MediaProbe.probeAndCreateVideo(
-                context = getApplication(),
-                uri = Uri.parse(validated),
-                source = "stream-url",
-                customTitle = customTitle
-            )
-            repository.saveVideo(video)
-            activeVideoIdFlow.value = video.id
-            activeClipIdFlow.value = null
-            activeTrackFlow.value = emptyList()
-            emitToast("Stream \"${video.name}\" pronto para cortar!")
-            _events.tryEmit(StudioEvent.NavigateToTab(com.example.ui.navigation.EditorRoute))
-        }
-    }
-
     fun deleteVideo(videoId: String) {
         viewModelScope.launch(Dispatchers.IO) {
             val v = repository.getVideo(videoId)
             repository.deleteVideo(videoId)
             v?.thumbPath?.let { path -> File(path).delete() }
+            if (v?.uriString?.startsWith("file://") == true) {
+                runCatching {
+                    val file = File(Uri.parse(v.uriString).path ?: "")
+                    val importedDir = File(getApplication<Application>().filesDir, "imported_videos")
+                    if (file.exists() && file.parentFile?.absolutePath == importedDir.absolutePath) {
+                        file.delete()
+                    }
+                }
+            }
             if (activeVideoIdFlow.value == videoId) {
                 activeVideoIdFlow.value = null
                 activeClipIdFlow.value = null
@@ -283,19 +271,24 @@ class VnixViewModel(application: Application) : AndroidViewModel(application) {
         silenceDb: Int,
         targetDurationSec: Int,
         maxClips: Int,
-        exactDuration: Boolean = uiState.value.settings.exactClipDuration
+        exactDuration: Boolean = uiState.value.settings.exactClipDuration,
+        focusMode: AnalysisFocusMode = uiState.value.settings.analysisFocus
     ) {
         val video = uiState.value.videos.firstOrNull { it.id == videoId } ?: run {
             emitToast("Selecione um vídeo válido primeiro.", isError = true)
             return
         }
-        if (MediaProbe.isAdaptiveStreamUrl(video.uriString)) {
-            emitToast("Streams HLS/DASH (.m3u8/.mpd) devem ser cortados direto no Editor sem análise automática.", isError = false)
-            return
-        }
         enqueueJob(JobKind.ANALYZE, "Análise: ${video.name}") { jobId ->
-            val settings = settingsRepository.getSettings()
+            val currentSettings = settingsRepository.getSettings()
             val clampedTarget = targetDurationSec.coerceIn(5, 180)
+            val clampedSilence = silenceDb.coerceIn(-55, -12)
+            val settings = currentSettings.copy(
+                silenceDb = clampedSilence,
+                targetClipDuration = clampedTarget,
+                exactClipDuration = exactDuration,
+                analysisFocus = focusMode
+            )
+            settingsRepository.updateSettings(settings)
             val output = SignalAnalyzer.analyzeVideo(
                 context = getApplication(),
                 videoId = video.id,
@@ -303,10 +296,11 @@ class VnixViewModel(application: Application) : AndroidViewModel(application) {
                 durationSec = video.durationSec,
                 hasAudio = video.hasAudio,
                 settings = settings,
-                silenceDb = silenceDb.coerceIn(-55, -12),
+                silenceDb = clampedSilence,
                 targetDurationSec = clampedTarget,
                 maxClips = maxClips.coerceIn(1, 20),
                 exactDuration = exactDuration,
+                focusMode = focusMode,
                 onProgress = { pct, msg -> updateJob(jobId, progress = pct, message = msg) }
             )
             val updatedVideo = video.copy(

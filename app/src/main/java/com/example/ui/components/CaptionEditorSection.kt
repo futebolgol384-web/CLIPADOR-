@@ -10,6 +10,7 @@ import android.speech.SpeechRecognizer
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -59,7 +60,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.Font
@@ -67,6 +71,8 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import com.example.media.ActiveCaptionState
+import com.example.media.CaptionRenderer
 import com.example.model.CaptionFontOption
 import com.example.model.CaptionPreset
 import com.example.model.CaptionSegment
@@ -90,7 +96,7 @@ fun CaptionEditorSection(
     captions: List<CaptionSegment>,
     captionStyle: CaptionStyle,
     clipDurationSec: Float,
-    currentRelTimeSec: Float,
+    currentRelTimeProvider: () -> Float,
     isBusy: Boolean,
     aiNotice: String?,
     onStyleChange: (CaptionStyle) -> Unit,
@@ -103,6 +109,14 @@ fun CaptionEditorSection(
     onSeekToRelSec: (Float) -> Unit
 ) {
     val context = LocalContext.current
+    val fontFamilies = remember {
+        CaptionFontOption.entries.associateWith { fontOpt ->
+            FontFamily(Font(fontOpt.fontRes, FontWeight.Normal))
+        }
+    }
+    val previewTypeface = remember(captionStyle.fontId, captionStyle.bold) {
+        CaptionRenderer.loadTypeface(context, captionStyle.fontId, captionStyle.bold)
+    }
     var showScriptBox by remember { mutableStateOf(false) }
     var scriptInput by remember { mutableStateOf("") }
     var isListening by remember { mutableStateOf(false) }
@@ -236,19 +250,75 @@ fun CaptionEditorSection(
         }
 
         if (captionStyle.enabled) {
-            // Presets
+            val safeStyle = CaptionStyleHelper.clampStyle(captionStyle)
+
+            // Inline live caption preview stage so styling & vertical position changes are always visible
+            Text("Prévia da Legenda (Ao Vivo)", style = MaterialTheme.typography.labelMedium, color = VnixEmerald)
+            Canvas(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(152.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(Color(0xFF0A0F1A))
+                    .border(1.dp, VnixBorder, RoundedCornerShape(12.dp))
+                    .testTag("caption_inline_preview_canvas")
+            ) {
+                val guideY = size.height * safeStyle.positionY
+                drawLine(
+                    color = VnixCyan.copy(alpha = 0.28f),
+                    start = Offset(0f, guideY),
+                    end = Offset(size.width, guideY),
+                    strokeWidth = 2f
+                )
+                val previewState = CaptionRenderer.resolvePreviewState(
+                    segments = captions,
+                    timeRelSec = currentRelTimeProvider(),
+                    style = safeStyle,
+                    isPlaying = false
+                ) ?: run {
+                    val sampleWords = (if (safeStyle.uppercase) "EXEMPLO DE LEGENDA" else "Exemplo de legenda").split(" ")
+                    ActiveCaptionState(
+                        segmentIndex = 0,
+                        segment = CaptionSegment("preview", 0f, 2f, "Exemplo de legenda"),
+                        words = sampleWords,
+                        activeWordIndex = if (safeStyle.karaokeHighlight) 1 else -1
+                    )
+                }
+                drawIntoCanvas { canvas ->
+                    CaptionRenderer.drawCaptionOnCanvas(
+                        canvas = canvas.nativeCanvas,
+                        widthPx = size.width.roundToInt(),
+                        heightPx = size.height.roundToInt(),
+                        state = previewState,
+                        rawStyle = safeStyle,
+                        typeface = previewTypeface
+                    )
+                }
+            }
+
+            // Presets (preserving current vertical position so legend never jumps or disappears)
             Text("Estilos Prontos", style = MaterialTheme.typography.labelMedium, color = VnixCyan)
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 CaptionPreset.entries.forEach { preset ->
-                    val isSelected = captionStyle.fontId == preset.style.fontId &&
-                        captionStyle.textColorHex == preset.style.textColorHex &&
-                        captionStyle.bgAlpha == preset.style.bgAlpha
+                    val isSelected = safeStyle.fontId == preset.style.fontId &&
+                        safeStyle.textColorHex == preset.style.textColorHex &&
+                        safeStyle.bgAlpha == preset.style.bgAlpha
                     FilterChip(
                         selected = isSelected,
-                        onClick = { onStyleChange(preset.style.copy(enabled = true)) },
+                        onClick = {
+                            onStyleChange(
+                                CaptionStyleHelper.clampStyle(
+                                    preset.style.copy(
+                                        enabled = true,
+                                        positionY = safeStyle.positionY,
+                                        maxWordsPerChunk = safeStyle.maxWordsPerChunk
+                                    )
+                                )
+                            )
+                        },
                         label = { Text(preset.label) },
                         modifier = Modifier.testTag("caption_preset_${preset.id}")
                     )
@@ -262,12 +332,10 @@ fun CaptionEditorSection(
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 CaptionFontOption.entries.forEach { fontOpt ->
-                    val customFamily = remember(fontOpt.fontRes) {
-                        FontFamily(Font(fontOpt.fontRes, FontWeight.Normal))
-                    }
+                    val customFamily = fontFamilies[fontOpt] ?: FontFamily.SansSerif
                     FilterChip(
-                        selected = captionStyle.fontId == fontOpt.id,
-                        onClick = { onStyleChange(captionStyle.copy(fontId = fontOpt.id)) },
+                        selected = safeStyle.fontId == fontOpt.id,
+                        onClick = { onStyleChange(CaptionStyleHelper.clampStyle(safeStyle.copy(fontId = fontOpt.id))) },
                         label = {
                             Text(
                                 text = fontOpt.displayName,
@@ -284,32 +352,51 @@ fun CaptionEditorSection(
             Column(modifier = Modifier.fillMaxWidth()) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                     Text("Tamanho da Letra", style = MaterialTheme.typography.bodySmall)
-                    Text("${captionStyle.fontSizeSp.roundToInt()} pt", style = MaterialTheme.typography.labelMedium, color = VnixCyan)
+                    Text("${safeStyle.fontSizeSp.roundToInt()} pt", style = MaterialTheme.typography.labelMedium, color = VnixCyan)
                 }
                 Slider(
-                    value = captionStyle.fontSizeSp,
-                    onValueChange = { onStyleChange(CaptionStyleHelper.clampStyle(captionStyle.copy(fontSizeSp = it))) },
-                    valueRange = 24f..72f,
+                    value = safeStyle.fontSizeSp.coerceIn(22f, 76f),
+                    onValueChange = { onStyleChange(CaptionStyleHelper.clampStyle(safeStyle.copy(fontSizeSp = it))) },
+                    valueRange = 22f..76f,
                     modifier = Modifier.testTag("caption_size_slider")
                 )
 
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                     Text("Posição Vertical na Tela", style = MaterialTheme.typography.bodySmall)
-                    Text("${(captionStyle.positionY * 100f).roundToInt()}%", style = MaterialTheme.typography.labelMedium, color = VnixCyan)
+                    Text("${(safeStyle.positionY * 100f).roundToInt()}%", style = MaterialTheme.typography.labelMedium, color = VnixCyan)
                 }
                 Slider(
-                    value = captionStyle.positionY,
-                    onValueChange = { onStyleChange(CaptionStyleHelper.clampStyle(captionStyle.copy(positionY = it))) },
-                    valueRange = 0.14f..0.88f,
+                    value = safeStyle.positionY.coerceIn(0.08f, 0.92f),
+                    onValueChange = { onStyleChange(CaptionStyleHelper.clampStyle(safeStyle.copy(positionY = it))) },
+                    valueRange = 0.08f..0.92f,
                     modifier = Modifier.testTag("caption_position_y_slider")
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf("Topo" to 0.22f, "Meio" to 0.50f, "Embaixo" to 0.77f).forEach { (lbl, pos) ->
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            onStyleChange(CaptionStyleHelper.clampStyle(safeStyle.copy(positionY = safeStyle.positionY - 0.03f)))
+                        },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                    ) {
+                        Text("Subir -3%")
+                    }
+                    listOf("Topo" to 0.14f, "Alto" to 0.25f, "Meio" to 0.50f, "Embaixo" to 0.80f).forEach { (lbl, pos) ->
                         FilterChip(
-                            selected = kotlin.math.abs(captionStyle.positionY - pos) < 0.04f,
-                            onClick = { onStyleChange(captionStyle.copy(positionY = pos)) },
+                            selected = kotlin.math.abs(safeStyle.positionY - pos) < 0.04f,
+                            onClick = { onStyleChange(CaptionStyleHelper.clampStyle(safeStyle.copy(positionY = pos))) },
                             label = { Text(lbl) }
                         )
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            onStyleChange(CaptionStyleHelper.clampStyle(safeStyle.copy(positionY = safeStyle.positionY + 0.03f)))
+                        },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                    ) {
+                        Text("Descer +3%")
                     }
                 }
             }
@@ -317,8 +404,8 @@ fun CaptionEditorSection(
             // Colors
             ColorPaletteRow(
                 label = "Cor da Letra",
-                selectedHex = captionStyle.textColorHex,
-                onSelect = { hex -> onStyleChange(captionStyle.copy(textColorHex = hex)) }
+                selectedHex = safeStyle.textColorHex,
+                onSelect = { hex -> onStyleChange(CaptionStyleHelper.clampStyle(safeStyle.copy(textColorHex = hex))) }
             )
 
             Row(
@@ -328,50 +415,59 @@ fun CaptionEditorSection(
             ) {
                 Text("Destacar palavra falada (Karaokê)", style = MaterialTheme.typography.bodySmall)
                 Switch(
-                    checked = captionStyle.karaokeHighlight,
-                    onCheckedChange = { onStyleChange(captionStyle.copy(karaokeHighlight = it)) }
+                    checked = safeStyle.karaokeHighlight,
+                    onCheckedChange = { onStyleChange(CaptionStyleHelper.clampStyle(safeStyle.copy(karaokeHighlight = it))) }
                 )
             }
-            if (captionStyle.karaokeHighlight) {
+            if (safeStyle.karaokeHighlight) {
                 ColorPaletteRow(
                     label = "Cor do Destaque",
-                    selectedHex = captionStyle.highlightColorHex,
-                    onSelect = { hex -> onStyleChange(captionStyle.copy(highlightColorHex = hex)) }
+                    selectedHex = safeStyle.highlightColorHex,
+                    onSelect = { hex -> onStyleChange(CaptionStyleHelper.clampStyle(safeStyle.copy(highlightColorHex = hex))) }
                 )
             }
 
             // Outline & Background & Toggles
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 Text("Grossura da Borda / Contorno", style = MaterialTheme.typography.bodySmall)
-                Text("${captionStyle.outlineWidth.roundToInt()}", style = MaterialTheme.typography.labelMedium, color = VnixCyan)
+                Text("${safeStyle.outlineWidth.roundToInt()}", style = MaterialTheme.typography.labelMedium, color = VnixCyan)
             }
             Slider(
-                value = captionStyle.outlineWidth,
-                onValueChange = { onStyleChange(CaptionStyleHelper.clampStyle(captionStyle.copy(outlineWidth = it))) },
-                valueRange = 0f..16f
+                value = safeStyle.outlineWidth.coerceIn(0f, 18f),
+                onValueChange = { onStyleChange(CaptionStyleHelper.clampStyle(safeStyle.copy(outlineWidth = it))) },
+                valueRange = 0f..18f
             )
-            if (captionStyle.outlineWidth > 0.5f) {
+            if (safeStyle.outlineWidth > 0.5f) {
                 ColorPaletteRow(
                     label = "Cor da Borda",
-                    selectedHex = captionStyle.outlineColorHex,
-                    onSelect = { hex -> onStyleChange(captionStyle.copy(outlineColorHex = hex)) }
+                    selectedHex = safeStyle.outlineColorHex,
+                    onSelect = { hex -> onStyleChange(CaptionStyleHelper.clampStyle(safeStyle.copy(outlineColorHex = hex))) }
                 )
             }
 
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 Text("Opacidade da Tarja / Fundo", style = MaterialTheme.typography.bodySmall)
-                Text("${(captionStyle.bgAlpha * 100f).roundToInt()}%", style = MaterialTheme.typography.labelMedium, color = VnixCyan)
+                Text("${(safeStyle.bgAlpha * 100f).roundToInt()}%", style = MaterialTheme.typography.labelMedium, color = VnixCyan)
             }
             Slider(
-                value = captionStyle.bgAlpha,
-                onValueChange = { onStyleChange(CaptionStyleHelper.clampStyle(captionStyle.copy(bgAlpha = it))) },
-                valueRange = 0f..0.95f
+                value = safeStyle.bgAlpha.coerceIn(0f, 0.98f),
+                onValueChange = { onStyleChange(CaptionStyleHelper.clampStyle(safeStyle.copy(bgAlpha = it))) },
+                valueRange = 0f..0.98f
             )
-            if (captionStyle.bgAlpha > 0.05f) {
+            if (safeStyle.bgAlpha > 0.05f) {
                 ColorPaletteRow(
                     label = "Cor da Tarja / Fundo",
-                    selectedHex = captionStyle.bgColorHex,
-                    onSelect = { hex -> onStyleChange(captionStyle.copy(bgColorHex = hex)) }
+                    selectedHex = safeStyle.bgColorHex,
+                    onSelect = { hex -> onStyleChange(CaptionStyleHelper.clampStyle(safeStyle.copy(bgColorHex = hex))) }
+                )
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text("Arredondamento da Tarja", style = MaterialTheme.typography.bodySmall)
+                    Text("${safeStyle.bgCornerRadius.roundToInt()} px", style = MaterialTheme.typography.labelMedium, color = VnixCyan)
+                }
+                Slider(
+                    value = safeStyle.bgCornerRadius.coerceIn(0f, 36f),
+                    onValueChange = { onStyleChange(CaptionStyleHelper.clampStyle(safeStyle.copy(bgCornerRadius = it))) },
+                    valueRange = 0f..36f
                 )
             }
 
@@ -380,20 +476,36 @@ fun CaptionEditorSection(
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 FilterChip(
-                    selected = captionStyle.uppercase,
-                    onClick = { onStyleChange(captionStyle.copy(uppercase = !captionStyle.uppercase)) },
+                    selected = safeStyle.uppercase,
+                    onClick = { onStyleChange(CaptionStyleHelper.clampStyle(safeStyle.copy(uppercase = !safeStyle.uppercase))) },
                     label = { Text("CAIXA ALTA") }
                 )
                 FilterChip(
-                    selected = captionStyle.bold,
-                    onClick = { onStyleChange(captionStyle.copy(bold = !captionStyle.bold)) },
+                    selected = safeStyle.bold,
+                    onClick = { onStyleChange(CaptionStyleHelper.clampStyle(safeStyle.copy(bold = !safeStyle.bold))) },
                     label = { Text("Negrito") }
                 )
                 FilterChip(
-                    selected = captionStyle.shadowEnabled,
-                    onClick = { onStyleChange(captionStyle.copy(shadowEnabled = !captionStyle.shadowEnabled)) },
+                    selected = safeStyle.shadowEnabled,
+                    onClick = { onStyleChange(CaptionStyleHelper.clampStyle(safeStyle.copy(shadowEnabled = !safeStyle.shadowEnabled))) },
                     label = { Text("Sombra") }
                 )
+            }
+
+            Text("Palavras por bloco (ao gerar/sincronizar)", style = MaterialTheme.typography.bodySmall)
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                listOf(2, 3, 4, 5, 6).forEach { count ->
+                    FilterChip(
+                        selected = safeStyle.maxWordsPerChunk == count,
+                        onClick = {
+                            onStyleChange(CaptionStyleHelper.clampStyle(safeStyle.copy(maxWordsPerChunk = count)))
+                        },
+                        label = { Text("$count pal.") }
+                    )
+                }
             }
 
             // Generation & Editing tools
@@ -594,7 +706,7 @@ fun CaptionEditorSection(
                 Text("Frases da Legenda (${captions.size})", style = MaterialTheme.typography.labelMedium)
                 OutlinedButton(
                     onClick = {
-                        val s = currentRelTimeSec.coerceIn(0f, (clipDurationSec - 0.5f).coerceAtLeast(0f))
+                        val s = currentRelTimeProvider().coerceIn(0f, (clipDurationSec - 0.5f).coerceAtLeast(0f))
                         val e = (s + 2.2f).coerceAtMost(clipDurationSec.coerceAtLeast(s + 0.4f))
                         val newSeg = CaptionSegment(
                             id = "cap_${UUID.randomUUID().toString().take(8)}",

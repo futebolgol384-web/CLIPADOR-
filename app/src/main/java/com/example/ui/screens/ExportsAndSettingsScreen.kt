@@ -1,6 +1,8 @@
 package com.example.ui.screens
 
+import android.graphics.SurfaceTexture
 import android.net.Uri
+import android.view.TextureView
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -24,6 +26,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CleaningServices
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.RocketLaunch
 import androidx.compose.material.icons.filled.SaveAlt
@@ -37,17 +40,21 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
@@ -55,10 +62,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.ui.PlayerView
 import com.example.data.ExportEntity
+import com.example.media.MediaProbe
 import com.example.media.VideoExporter
 import com.example.model.EncodeQualityPreset
 import com.example.model.ExportPreset
@@ -484,23 +493,79 @@ private fun ExportPreviewDialog(
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
+    val targetUri = remember(export.id) {
+        val file = File(export.filePath)
+        when {
+            file.exists() -> Uri.fromFile(file)
+            !export.galleryUri.isNullOrBlank() -> Uri.parse(export.galleryUri)
+            else -> null
+        }
+    }
+    var isPlaying by remember(export.id) { mutableStateOf(false) }
+    var posSec by remember(export.id) { mutableFloatStateOf(0f) }
+    var totalDurSec by remember(export.id) { mutableFloatStateOf(export.durationSec.coerceAtLeast(1f)) }
+    var previewError by remember(export.id) { mutableStateOf<String?>(null) }
+
     val player = remember(export.id) {
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(2500, 10_000, 400, 1000)
             .build()
         ExoPlayer.Builder(context)
             .setLoadControl(loadControl)
-            .build().apply {
-                val file = File(export.filePath)
-                val uri = if (file.exists()) Uri.fromFile(file) else Uri.parse(export.galleryUri ?: "")
-                setMediaItem(MediaItem.fromUri(uri))
-                prepare()
-                playWhenReady = true
+            .build()
+    }
+    val textureView = remember(export.id) {
+        TextureView(context).apply {
+            surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
+                    player.setVideoTextureView(this@apply)
+                }
+                override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {}
+                override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean = true
+                override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
             }
+        }
+    }
+
+    LaunchedEffect(targetUri) {
+        if (targetUri == null || !MediaProbe.isVideoUriReadable(context, targetUri)) {
+            previewError = "O arquivo exportado não foi encontrado no armazenamento."
+        } else {
+            previewError = null
+            player.setVideoTextureView(textureView)
+            player.setMediaItem(MediaItem.fromUri(targetUri))
+            player.repeatMode = Player.REPEAT_MODE_ONE
+            player.prepare()
+            player.playWhenReady = true
+        }
     }
 
     DisposableEffect(player) {
-        onDispose { player.release() }
+        val listener = object : Player.Listener {
+            override fun onIsPlayingChanged(playing: Boolean) {
+                isPlaying = playing
+            }
+            override fun onPlayerError(error: PlaybackException) {
+                previewError = "Não foi possível reproduzir (${error.errorCodeName})."
+            }
+        }
+        player.addListener(listener)
+        onDispose {
+            player.removeListener(listener)
+            player.clearVideoTextureView(textureView)
+            player.release()
+        }
+    }
+
+    LaunchedEffect(player, previewError) {
+        while (previewError == null) {
+            val durMs = player.duration
+            if (durMs > 0L) {
+                totalDurSec = (durMs / 1000f).coerceAtLeast(0.5f)
+            }
+            posSec = (player.currentPosition.coerceAtLeast(0L) / 1000f).coerceIn(0f, totalDurSec)
+            kotlinx.coroutines.delay(120L)
+        }
     }
 
     Dialog(onDismissRequest = onDismiss) {
@@ -536,17 +601,59 @@ private fun ExportPreviewDialog(
                         .fillMaxWidth()
                         .aspectRatio(9f / 16f)
                         .clip(RoundedCornerShape(12.dp))
-                        .background(VnixBg)
+                        .background(Color.Black),
+                    contentAlignment = Alignment.Center
                 ) {
-                    AndroidView(
-                        factory = { ctx ->
-                            PlayerView(ctx).apply {
-                                this.player = player
-                                useController = true
-                            }
-                        },
-                        modifier = Modifier.fillMaxSize()
-                    )
+                    if (previewError == null) {
+                        AndroidView(
+                            factory = { textureView },
+                            update = { tv ->
+                                if (tv.isAvailable) {
+                                    player.setVideoTextureView(tv)
+                                }
+                            },
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    } else {
+                        Text(
+                            text = previewError ?: "",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = VnixCoral,
+                            modifier = Modifier.padding(16.dp)
+                        )
+                    }
+                }
+
+                if (previewError == null) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        IconButton(
+                            onClick = { if (isPlaying) player.pause() else player.play() }
+                        ) {
+                            Icon(
+                                imageVector = if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                                contentDescription = if (isPlaying) "Pausar" else "Reproduzir",
+                                tint = VnixCyan
+                            )
+                        }
+                        Slider(
+                            value = posSec.coerceIn(0f, totalDurSec),
+                            onValueChange = { v ->
+                                posSec = v
+                                player.seekTo((v * 1000f).toLong())
+                            },
+                            valueRange = 0f..totalDurSec.coerceAtLeast(0.5f),
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(
+                            text = formatDurationSec(posSec),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = VnixCyan
+                        )
+                    }
                 }
             }
         }

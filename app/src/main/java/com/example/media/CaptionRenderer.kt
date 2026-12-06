@@ -65,6 +65,39 @@ object CaptionRenderer {
         )
     }
 
+    fun resolvePreviewState(
+        segments: List<CaptionSegment>,
+        timeRelSec: Float,
+        style: CaptionStyle,
+        isPlaying: Boolean
+    ): ActiveCaptionState? {
+        if (!style.enabled || segments.isEmpty()) return null
+        resolveActiveState(segments, timeRelSec, style)?.let { return it }
+        if (isPlaying) return null
+
+        // When paused for editing/positioning, display the nearest non-empty caption so
+        // moving captions vertically or toggling presets never makes the caption vanish at gaps.
+        val nonEmpty = segments.withIndex().filter { it.value.text.trim().isNotEmpty() }
+        if (nonEmpty.isEmpty()) return null
+        val nearest = nonEmpty.minByOrNull { (_, seg) ->
+            when {
+                timeRelSec < seg.startSec -> seg.startSec - timeRelSec
+                timeRelSec > seg.endSec -> timeRelSec - seg.endSec
+                else -> 0f
+            }
+        } ?: nonEmpty.first()
+        val seg = nearest.value
+        val rawText = if (style.uppercase) seg.text.uppercase() else seg.text
+        val words = rawText.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+        if (words.isEmpty()) return null
+        return ActiveCaptionState(
+            segmentIndex = nearest.index,
+            segment = seg,
+            words = words,
+            activeWordIndex = if (style.karaokeHighlight) 0 else -1
+        )
+    }
+
     fun drawCaptionOnCanvas(
         canvas: Canvas,
         widthPx: Int,
@@ -73,6 +106,7 @@ object CaptionRenderer {
         rawStyle: CaptionStyle,
         typeface: Typeface
     ) {
+        if (widthPx <= 0 || heightPx <= 0) return
         val style = CaptionStyleHelper.clampStyle(rawStyle)
         val scale = (widthPx / 720f).coerceAtLeast(0.25f)
         val textSizePx = style.fontSizeSp * scale * 1.15f
@@ -92,15 +126,22 @@ object CaptionRenderer {
             color = style.outlineColorHex.toInt()
         }
 
-        if (style.shadowEnabled) {
-            val shadowRadius = 7f * scale
-            val shadowDy = 3f * scale
-            if (style.outlineWidth > 0f) {
-                strokePaint.setShadowLayer(shadowRadius, 0f, shadowDy, 0xCC000000.toInt())
-            } else {
-                fillPaint.setShadowLayer(shadowRadius, 0f, shadowDy, 0xCC000000.toInt())
+        // Hardware-safe explicit shadow paint avoids GPU setShadowLayer clip glitches near canvas edges
+        val shadowPaint = if (style.shadowEnabled) {
+            Paint(fillPaint).apply {
+                if (style.outlineWidth > 0f) {
+                    this.style = Paint.Style.FILL_AND_STROKE
+                    strokeJoin = Paint.Join.ROUND
+                    strokeCap = Paint.Cap.ROUND
+                    this.strokeWidth = strokePaint.strokeWidth
+                }
+                color = 0xB8000000.toInt()
             }
+        } else {
+            null
         }
+        val shadowDx = 2.2f * scale
+        val shadowDy = 3.2f * scale
 
         val maxLineWidth = widthPx * 0.86f
         val spaceWidth = fillPaint.measureText(" ")
@@ -130,7 +171,7 @@ object CaptionRenderer {
         if (lines.isEmpty()) return
 
         val fm = fillPaint.fontMetrics
-        val singleLineH = fm.descent - fm.ascent
+        val singleLineH = (fm.descent - fm.ascent).coerceAtLeast(1f)
         val lineGap = textSizePx * 0.16f
         val totalTextH = lines.size * singleLineH + (lines.size - 1) * lineGap
 
@@ -139,20 +180,20 @@ object CaptionRenderer {
         }
         val maxActualLineW = lineWidths.maxOrNull() ?: 0f
 
-        val centerY = (heightPx * style.positionY).coerceIn(
-            totalTextH / 2f + 18f * scale,
-            heightPx - totalTextH / 2f - 18f * scale
-        )
+        val marginY = 12f * scale
+        val minCenterY = (totalTextH / 2f + marginY).coerceAtMost(heightPx * 0.5f)
+        val maxCenterY = max(minCenterY, heightPx - totalTextH / 2f - marginY)
+        val centerY = (heightPx * style.positionY).coerceIn(minCenterY, maxCenterY)
         val topY = centerY - totalTextH / 2f
 
         if (style.bgAlpha > 0.01f) {
             val padX = 22f * scale
             val padY = 12f * scale
             val boxRect = RectF(
-                (widthPx - maxActualLineW) / 2f - padX,
-                topY - padY,
-                (widthPx + maxActualLineW) / 2f + padX,
-                topY + totalTextH + padY
+                ((widthPx - maxActualLineW) / 2f - padX).coerceAtLeast(4f * scale),
+                (topY - padY).coerceAtLeast(4f * scale),
+                ((widthPx + maxActualLineW) / 2f + padX).coerceAtMost(widthPx - 4f * scale),
+                (topY + totalTextH + padY).coerceAtMost(heightPx - 4f * scale)
             )
             val baseBg = style.bgColorHex.toInt()
             val alphaInt = (style.bgAlpha * 255f).roundToInt().coerceIn(0, 255)
@@ -177,6 +218,9 @@ object CaptionRenderer {
             val baselineY = topY + lineIdx * (singleLineH + lineGap) - fm.ascent
 
             line.forEachIndexed { wordPos, entry ->
+                if (shadowPaint != null) {
+                    canvas.drawText(entry.text, cursorX + shadowDx, baselineY + shadowDy, shadowPaint)
+                }
                 if (style.outlineWidth > 0f) {
                     canvas.drawText(entry.text, cursorX, baselineY, strokePaint)
                 }

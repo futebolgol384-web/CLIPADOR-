@@ -273,9 +273,6 @@ fun VnixStudioApp(viewModel: VnixViewModel) {
                                     onPickMediaUri = { uri, source, persist ->
                                         viewModel.importVideoUri(uri, source, persist)
                                         navigateToTab(DashboardRoute)
-                                    },
-                                    onImportStreamUrl = { url, title ->
-                                        viewModel.importStreamUrl(url, title)
                                     }
                                 )
                             }
@@ -284,8 +281,8 @@ fun VnixStudioApp(viewModel: VnixViewModel) {
                                 AnalysisScreen(
                                     uiState = uiState,
                                     onSelectVideo = { vidId -> viewModel.selectVideo(vidId) },
-                                    onRunAnalysis = { vidId, silenceDb, targetDur, maxClips, exactDur ->
-                                        viewModel.runSignalAnalysis(vidId, silenceDb, targetDur, maxClips, exactDur)
+                                    onRunAnalysis = { vidId, silenceDb, targetDur, maxClips, exactDur, focusMode ->
+                                        viewModel.runSignalAnalysis(vidId, silenceDb, targetDur, maxClips, exactDur, focusMode)
                                     },
                                     onToggleClipSelected = { clipId, checked ->
                                         viewModel.toggleClipSelected(clipId, checked)
