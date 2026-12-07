@@ -33,15 +33,25 @@ jobs:
               -dname "CN=Android Debug,O=Android,C=US"
           fi
 
-      - name: Build Debug APK
+      - name: Build Debug APK (optimized settings already in build.gradle)
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon
+          ./gradlew assembleDebug --no-daemon --stacktrace
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: VNIX-Clipador-APK
-          path: app/build/outputs/apk/debug/*.apk
+          path: |
+            app/build/outputs/apk/debug/*.apk
+            app/build/outputs/apk/androidTest/debug/*.apk
           if-no-files-found: error
           retention-days: 30
+
+      - name: Summary
+        run: |
+          echo "### APK gerado" >> $GITHUB_STEP_SUMMARY
+          echo "- Artifact: **VNIX-Clipador-APK**" >> $GITHUB_STEP_SUMMARY
+          echo "- Tipo: debug (para testar)" >> $GITHUB_STEP_SUMMARY
+          echo "- Otimizações no código: minify, shrinkResources, resConfigs(pt,en), ABI splits" >> $GITHUB_STEP_SUMMARY
+          echo "- Para release assinado: configure Secrets KEYSTORE + STORE_PASSWORD + KEY_PASSWORD" >> $GITHUB_STEP_SUMMARY
