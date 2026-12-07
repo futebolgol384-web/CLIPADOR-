@@ -11,9 +11,12 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
 import androidx.core.content.FileProvider
+import androidx.media3.common.C
 import androidx.media3.common.Effect
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
+import androidx.media3.common.audio.AudioProcessor
+import androidx.media3.common.audio.BaseAudioProcessor
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.effect.MatrixTransformation
 import androidx.media3.effect.OverlayEffect
@@ -21,9 +24,11 @@ import androidx.media3.effect.Presentation
 import androidx.media3.transformer.Composition
 import androidx.media3.transformer.DefaultEncoderFactory
 import androidx.media3.transformer.EditedMediaItem
+import androidx.media3.transformer.EditedMediaItemSequence
 import androidx.media3.transformer.Effects
 import androidx.media3.transformer.ExportException
 import androidx.media3.transformer.ExportResult
+import androidx.media3.transformer.FrameworkMuxer
 import androidx.media3.transformer.ProgressHolder
 import androidx.media3.transformer.Transformer
 import androidx.media3.transformer.VideoEncoderSettings
@@ -44,14 +49,39 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.serialization.json.Json
 import java.io.File
 import java.io.FileInputStream
+import java.nio.ByteBuffer
 import java.util.UUID
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
 @UnstableApi
+private class CleanPcmPassthroughProcessor : BaseAudioProcessor() {
+    override fun onConfigure(inputAudioFormat: AudioProcessor.AudioFormat): AudioProcessor.AudioFormat {
+        if (inputAudioFormat.encoding == C.ENCODING_INVALID) {
+            return AudioProcessor.AudioFormat.NOT_SET
+        }
+        return inputAudioFormat
+    }
+
+    override fun queueInput(inputBuffer: ByteBuffer) {
+        val remaining = inputBuffer.remaining()
+        if (remaining == 0) return
+        val out = replaceOutputBuffer(remaining)
+        out.put(inputBuffer)
+        out.flip()
+    }
+}
+
+@UnstableApi
 object VideoExporter {
 
     private val splitJson = Json { ignoreUnknownKeys = true }
+
+    private data class ExportAttemptConfig(
+        val resolution: VideoResolution,
+        val useFrameworkMuxer: Boolean,
+        val overrideFrameRate: Boolean
+    )
 
     suspend fun exportClip(
         context: Context,
@@ -65,10 +95,7 @@ object VideoExporter {
         liteMode: Boolean = false,
         onProgress: (Int, String) -> Unit
     ): ExportEntity {
-        val resolution = resolutionOverride ?: VideoResolution.fromId(clip.resolution)
-        val outW = resolution.width
-        val outH = resolution.height
-
+        val requestedResolution = resolutionOverride ?: VideoResolution.fromId(clip.resolution)
         val startMs = (clip.startSec.coerceAtLeast(0f) * 1000f).toLong()
         val endMs = (clip.endSec.coerceAtMost(video.durationSec) * 1000f).toLong()
         val durSec = ((endMs - startMs) / 1000f).coerceAtLeast(0.5f)
@@ -78,58 +105,13 @@ object VideoExporter {
 
         val isSplitMode = clip.layoutMode == SplitLayoutHelper.MODE_SPLIT
         val autoFollow = !isSplitMode && clip.autoFollow && keyframes.isNotEmpty()
-
-        val videoEffects: List<Effect> = if (isSplitMode) {
-            val layout = clip.splitJson
+        val parsedSplitLayout = if (isSplitMode) {
+            clip.splitJson
                 ?.takeIf { it.isNotBlank() }
                 ?.let { raw -> runCatching { splitJson.decodeFromString<SplitLayout>(raw) }.getOrNull() }
                 ?: SplitLayout()
-            listOf(SplitScreenGlEffect(layout, outW, outH))
         } else {
-            val srcW = video.width.coerceAtLeast(16)
-            val srcH = video.height.coerceAtLeast(16)
-            val zoom = clip.zoom.coerceIn(1.0f, 3.0f)
-            val offX = clip.offsetX.coerceIn(-1f, 1f)
-            val offY = clip.offsetY.coerceIn(-1f, 1f)
-
-            val cropBox = MotionTracker.computeCropBox(srcW, srcH, zoom)
-
-            val panZoomTransformation = MatrixTransformation { presentationTimeUs ->
-                val tRelSec = (presentationTimeUs / 1_000_000f).coerceAtLeast(0f)
-                val (fx, fy) = if (autoFollow) {
-                    val (trX, trY) = MotionTracker.interpolateTrackAt(keyframes, tRelSec)
-                    (trX + offX * 0.35f).coerceIn(0f, 1f) to (trY + offY * 0.35f).coerceIn(0f, 1f)
-                } else {
-                    (0.5f + offX * 0.5f).coerceIn(0f, 1f) to (0.5f + offY * 0.5f).coerceIn(0f, 1f)
-                }
-
-                val (cropX, cropY) = MotionTracker.cropXYFromFocus(
-                    srcW = srcW,
-                    srcH = srcH,
-                    cropW = cropBox.cropWidth,
-                    cropH = cropBox.cropHeight,
-                    focusX = fx,
-                    focusY = fy
-                )
-
-                val centerPxX = cropX + cropBox.cropWidth / 2f
-                val centerPxY = cropY + cropBox.cropHeight / 2f
-                val centerNdcX = (centerPxX / srcW) * 2f - 1f
-                val centerNdcY = 1f - (centerPxY / srcH) * 2f
-
-                Matrix().apply {
-                    postTranslate(-centerNdcX, -centerNdcY)
-                    postScale(zoom, zoom)
-                }
-            }
-
-            val presentationEffect = Presentation.createForWidthAndHeight(
-                outW,
-                outH,
-                Presentation.LAYOUT_SCALE_TO_FIT_WITH_CROP
-            )
-
-            listOf(panZoomTransformation, presentationEffect)
+            null
         }
 
         val captions = clip.captionsJson
@@ -141,34 +123,105 @@ object VideoExporter {
             ?.let { raw -> runCatching { splitJson.decodeFromString<CaptionStyle>(raw) }.getOrNull() }
             ?: CaptionStyle()
 
-        val allVideoEffects: List<Effect> = if (captionStyle.enabled && captions.isNotEmpty()) {
-            videoEffects + OverlayEffect(
-                listOf(
-                    CaptionBitmapOverlay(
-                        context = context,
-                        segments = captions,
-                        rawStyle = captionStyle,
-                        outputWidth = outW,
-                        outputHeight = outH
+        fun buildComposition(targetRes: VideoResolution, overrideFrameRate: Boolean): Composition {
+            val outW = targetRes.width
+            val outH = targetRes.height
+            val videoEffects: List<Effect> = if (isSplitMode && parsedSplitLayout != null) {
+                listOf(SplitScreenGlEffect(parsedSplitLayout, outW, outH))
+            } else {
+                val srcW = video.width.coerceAtLeast(16)
+                val srcH = video.height.coerceAtLeast(16)
+                val zoom = clip.zoom.coerceIn(1.0f, 3.0f)
+                val offX = clip.offsetX.coerceIn(-1f, 1f)
+                val offY = clip.offsetY.coerceIn(-1f, 1f)
+                val cropBox = MotionTracker.computeCropBox(srcW, srcH, zoom)
+
+                val panZoomTransformation = MatrixTransformation { presentationTimeUs ->
+                    val tRelSec = (presentationTimeUs / 1_000_000f).coerceAtLeast(0f)
+                    val (fx, fy) = if (autoFollow) {
+                        val (trX, trY) = MotionTracker.interpolateTrackAt(keyframes, tRelSec)
+                        (trX + offX * 0.35f).coerceIn(0f, 1f) to (trY + offY * 0.35f).coerceIn(0f, 1f)
+                    } else {
+                        (0.5f + offX * 0.5f).coerceIn(0f, 1f) to (0.5f + offY * 0.5f).coerceIn(0f, 1f)
+                    }
+
+                    val (cropX, cropY) = MotionTracker.cropXYFromFocus(
+                        srcW = srcW,
+                        srcH = srcH,
+                        cropW = cropBox.cropWidth,
+                        cropH = cropBox.cropHeight,
+                        focusX = fx,
+                        focusY = fy
+                    )
+
+                    val centerPxX = cropX + cropBox.cropWidth / 2f
+                    val centerPxY = cropY + cropBox.cropHeight / 2f
+                    val centerNdcX = (centerPxX / srcW) * 2f - 1f
+                    val centerNdcY = 1f - (centerPxY / srcH) * 2f
+
+                    Matrix().apply {
+                        postTranslate(-centerNdcX, -centerNdcY)
+                        postScale(zoom, zoom)
+                    }
+                }
+
+                val presentationEffect = Presentation.createForWidthAndHeight(
+                    outW,
+                    outH,
+                    Presentation.LAYOUT_SCALE_TO_FIT_WITH_CROP
+                )
+                listOf(panZoomTransformation, presentationEffect)
+            }
+
+            val allVideoEffects: List<Effect> = if (captionStyle.enabled && captions.isNotEmpty()) {
+                videoEffects + OverlayEffect(
+                    listOf(
+                        CaptionBitmapOverlay(
+                            context = context,
+                            segments = captions,
+                            rawStyle = captionStyle,
+                            outputWidth = outW,
+                            outputHeight = outH
+                        )
                     )
                 )
+            } else {
+                videoEffects
+            }
+
+            val mediaItem = MediaProbe.buildMediaItem(
+                uri = Uri.parse(video.uriString),
+                startMs = startMs,
+                endMs = endMs
             )
-        } else {
-            videoEffects
-        }
 
-        val mediaItem = MediaProbe.buildMediaItem(
-            uri = Uri.parse(video.uriString),
-            startMs = startMs,
-            endMs = endMs
-        )
+            // Re-encoding clipped audio via CleanPcmPassthroughProcessor prevents raw AAC packet
+            // timestamp / edit-list mismatches that trigger "Muxer error" on trimmed live streams.
+            val audioProcessors: List<AudioProcessor> = if (video.hasAudio) {
+                listOf(CleanPcmPassthroughProcessor())
+            } else {
+                emptyList()
+            }
 
-        val editedBuilder = EditedMediaItem.Builder(mediaItem)
-            .setEffects(Effects(emptyList(), allVideoEffects))
-        if (video.fps > 31f && (liteMode || preset == ExportPreset.REELS || preset == ExportPreset.TIKTOK)) {
-            editedBuilder.setFrameRate(if (liteMode) 30 else preset.maxFps)
+            val editedBuilder = EditedMediaItem.Builder(mediaItem)
+                .setEffects(Effects(audioProcessors, allVideoEffects))
+            if (!video.hasAudio) {
+                editedBuilder.setRemoveAudio(true)
+            }
+            if (overrideFrameRate && video.fps > 31f && (liteMode || preset == ExportPreset.REELS || preset == ExportPreset.TIKTOK)) {
+                editedBuilder.setFrameRate(if (liteMode) 30 else preset.maxFps)
+            }
+            val editedItem = editedBuilder.build()
+
+            val sequence = if (video.hasAudio) {
+                EditedMediaItemSequence.withAudioAndVideoFrom(listOf(editedItem))
+            } else {
+                EditedMediaItemSequence.withVideoFrom(listOf(editedItem))
+            }
+            return Composition.Builder(sequence)
+                .setHdrMode(Composition.HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_OPEN_GL)
+                .build()
         }
-        val editedMediaItem = editedBuilder.build()
 
         val exportsDir = File(context.filesDir, "exports").apply { mkdirs() }
         val tmpDir = File(context.cacheDir, "vnix_tmp").apply { mkdirs() }
@@ -178,26 +231,65 @@ object VideoExporter {
         val tmpFile = File(tmpDir, "tmp_$fileName")
         val finalFile = File(exportsDir, fileName)
 
-        val targetBitrate = when {
-            outW >= 1080 -> qualityPreset.videoBitrate1080
-            outW >= 720 -> qualityPreset.videoBitrate720
-            else -> qualityPreset.videoBitrate540
+        val attempts = buildList {
+            add(ExportAttemptConfig(requestedResolution, useFrameworkMuxer = false, overrideFrameRate = true))
+            add(ExportAttemptConfig(requestedResolution, useFrameworkMuxer = true, overrideFrameRate = false))
+            if (requestedResolution.width >= 1080) {
+                add(ExportAttemptConfig(VideoResolution.HD_720, useFrameworkMuxer = true, overrideFrameRate = false))
+            }
         }
 
-        onProgress(8, "Iniciando renderização ${outW}x${outH} (${preset.shortLabel})...")
+        var completedResolution = requestedResolution
+        var lastError: Throwable? = null
 
         try {
-            runTransformerOnMain(
-                context = context,
-                editedMediaItem = editedMediaItem,
-                outputPath = tmpFile.absolutePath,
-                targetBitrate = targetBitrate,
-                onProgress = { pct ->
-                    val scaled = 10 + (pct * 0.85f).toInt()
-                    onProgress(scaled.coerceIn(10, 95), "Renderizando ${outW}x${outH}... $pct%")
+            for ((idx, attempt) in attempts.withIndex()) {
+                tmpFile.delete()
+                val res = attempt.resolution
+                val targetBitrate = when {
+                    res.width >= 1080 -> qualityPreset.videoBitrate1080
+                    res.width >= 720 -> qualityPreset.videoBitrate720
+                    else -> qualityPreset.videoBitrate540
                 }
-            )
+                val attemptLabel = when (idx) {
+                    0 -> "Iniciando renderização ${res.id} (${preset.shortLabel})..."
+                    1 -> "Reajustando muxer para compatibilidade (${res.id})..."
+                    else -> "Aplicando fallback seguro ${res.id} para este aparelho..."
+                }
+                onProgress(8, attemptLabel)
 
+                try {
+                    val composition = buildComposition(res, attempt.overrideFrameRate)
+                    runTransformerOnMain(
+                        context = context,
+                        composition = composition,
+                        outputPath = tmpFile.absolutePath,
+                        targetBitrate = targetBitrate,
+                        useFrameworkMuxer = attempt.useFrameworkMuxer,
+                        onProgress = { pct ->
+                            val scaled = 10 + (pct * 0.85f).toInt()
+                            onProgress(scaled.coerceIn(10, 95), "Renderizando ${res.id}... $pct%")
+                        }
+                    )
+                    if (tmpFile.exists() && tmpFile.length() > 0L) {
+                        completedResolution = res
+                        lastError = null
+                        break
+                    } else {
+                        lastError = IllegalStateException("Arquivo MP4 não foi gerado.")
+                    }
+                } catch (t: Throwable) {
+                    if (t is kotlinx.coroutines.CancellationException) throw t
+                    lastError = t
+                    if (idx == attempts.lastIndex) {
+                        throw t
+                    }
+                }
+            }
+
+            if (lastError != null) {
+                throw lastError
+            }
             if (!tmpFile.exists() || tmpFile.length() == 0L) {
                 throw IllegalStateException("Arquivo MP4 não foi gerado.")
             }
@@ -221,7 +313,7 @@ object VideoExporter {
                 videoId = video.id,
                 title = clip.title,
                 preset = preset.id,
-                resolution = resolution.id,
+                resolution = completedResolution.id,
                 durationSec = durSec,
                 autoFollow = autoFollow,
                 fileName = fileName,
@@ -237,9 +329,10 @@ object VideoExporter {
 
     private suspend fun runTransformerOnMain(
         context: Context,
-        editedMediaItem: EditedMediaItem,
+        composition: Composition,
         outputPath: String,
         targetBitrate: Int,
+        useFrameworkMuxer: Boolean,
         onProgress: (Int) -> Unit
     ) {
         val mainHandler = Handler(Looper.getMainLooper())
@@ -269,16 +362,32 @@ object VideoExporter {
                         exportException: ExportException
                     ) {
                         progressRunnable?.let { mainHandler.removeCallbacks(it) }
-                        if (cont.isActive) cont.resumeWithException(exportException)
+                        if (cont.isActive) {
+                            val detail = exportException.cause?.message
+                                ?.takeIf { it.isNotBlank() && it != exportException.message }
+                                ?.let { ": $it" }
+                                .orEmpty()
+                            val readable = IllegalStateException(
+                                "${exportException.message ?: "Erro ao exportar"} [${exportException.errorCodeName}]$detail",
+                                exportException
+                            )
+                            cont.resumeWithException(readable)
+                        }
                     }
                 }
 
-                transformer = Transformer.Builder(context)
+                val builder = Transformer.Builder(context)
                     .setVideoMimeType(MimeTypes.VIDEO_H264)
                     .setAudioMimeType(MimeTypes.AUDIO_AAC)
                     .setEncoderFactory(encoderFactory)
+                    .setMaxDelayBetweenMuxerSamplesMs(C.TIME_UNSET)
                     .addListener(listener)
-                    .build()
+
+                if (useFrameworkMuxer) {
+                    builder.setMuxerFactory(FrameworkMuxer.Factory())
+                }
+
+                transformer = builder.build()
 
                 cont.invokeOnCancellation {
                     mainHandler.post {
@@ -287,7 +396,7 @@ object VideoExporter {
                     }
                 }
 
-                transformer.start(editedMediaItem, outputPath)
+                transformer.start(composition, outputPath)
 
                 val holder = ProgressHolder()
                 val poller = object : Runnable {

@@ -241,18 +241,23 @@ class CaptionBitmapOverlay(
     context: Context,
     private val segments: List<CaptionSegment>,
     rawStyle: CaptionStyle,
-    private val outputWidth: Int,
-    private val outputHeight: Int
+    outputWidth: Int,
+    outputHeight: Int
 ) : BitmapOverlay() {
 
     private val style = CaptionStyleHelper.clampStyle(rawStyle)
     private val typeface: Typeface = CaptionRenderer.loadTypeface(context, style.fontId, style.bold)
-    private val bitmap: Bitmap = Bitmap.createBitmap(
-        max(16, outputWidth),
-        max(16, outputHeight),
-        Bitmap.Config.ARGB_8888
+    private val w = max(16, outputWidth)
+    private val h = max(16, outputHeight)
+    private val bitmaps: Array<Bitmap> = arrayOf(
+        Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888),
+        Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
     )
-    private val canvas: Canvas = Canvas(bitmap)
+    private val canvases: Array<Canvas> = arrayOf(
+        Canvas(bitmaps[0]),
+        Canvas(bitmaps[1])
+    )
+    private var activeIndex: Int = 0
     private var lastRenderKey: Long = Long.MIN_VALUE
 
     override fun getBitmap(presentationTimeUs: Long): Bitmap {
@@ -266,25 +271,29 @@ class CaptionBitmapOverlay(
 
         if (renderKey != lastRenderKey) {
             lastRenderKey = renderKey
-            canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
+            activeIndex = 1 - activeIndex
+            val targetCanvas = canvases[activeIndex]
+            targetCanvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
             if (state != null) {
                 CaptionRenderer.drawCaptionOnCanvas(
-                    canvas = canvas,
-                    widthPx = bitmap.width,
-                    heightPx = bitmap.height,
+                    canvas = targetCanvas,
+                    widthPx = w,
+                    heightPx = h,
                     state = state,
                     rawStyle = style,
                     typeface = typeface
                 )
             }
         }
-        return bitmap
+        return bitmaps[activeIndex]
     }
 
     override fun release() {
         super.release()
-        if (!bitmap.isRecycled) {
-            bitmap.recycle()
+        bitmaps.forEach { bmp ->
+            if (!bmp.isRecycled) {
+                bmp.recycle()
+            }
         }
     }
 }
