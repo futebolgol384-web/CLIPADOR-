@@ -506,4 +506,66 @@ class VnixEngineUnitTest {
         assertTrue("Expected visual-only standout clip >= 60/100, got ${top.score}", top.score >= 60)
         assertTrue(top.startSec in 12f..20f)
     }
+
+    @Test
+    fun scoreCandidateWindows_prefersScreamAndBodyMovementOverFlatMonotone() {
+        val dur = 95f
+        val n = 95
+        val rms = FloatArray(n) { -24f }
+        val peak = FloatArray(n) { -18f }
+        val silence = FloatArray(n) { 0f }
+        val motion = FloatArray(n) { 0.12f }
+        val scenes = FloatArray(n) { 0f }
+
+        // Flat monotone section 8..38s
+        for (i in 8..38) {
+            rms[i] = -21f
+            peak[i] = -15f
+            motion[i] = 0.14f
+        }
+
+        // Scream ("grito") + heavy body movement burst at 60..64s inside 52..82s segment
+        for (i in 60..64) {
+            rms[i] = -8f
+            peak[i] = -1f
+            motion[i] = 0.92f
+        }
+        scenes[61] = 1f
+
+        val sortedRms = rms.sorted()
+        val rmsLow = sortedRms[(sortedRms.size * 0.15f).toInt()]
+        val rmsHigh = sortedRms[(sortedRms.size * 0.92f).toInt()]
+
+        val clips = SignalAnalyzer.scoreCandidateWindows(
+            durationSec = dur,
+            rmsSec = rms,
+            peakSec = peak,
+            silenceSec = silence,
+            sceneBins = scenes,
+            motionSec = motion,
+            silenceIntervals = emptyList(),
+            sceneEvents = listOf(SceneEvent(61f, 0.8f)),
+            rmsLow = rmsLow,
+            rmsSpan = maxOf(4.5f, rmsHigh - rmsLow),
+            motHigh = 0.92f,
+            hasAudio = true,
+            targetDur = 30,
+            maxClips = 2,
+            exactDuration = true,
+            focusMode = AnalysisFocusMode.BALANCED
+        )
+
+        assertTrue(clips.isNotEmpty())
+        val top = clips.maxBy { it.score }
+        // Top clip must capture the 60..64s scream & body-movement climax
+        assertTrue(
+            "Expected top clip [${top.startSec}..${top.endSec}] to cover scream at 60..64s",
+            top.startSec <= 60f && top.endSec >= 64f
+        )
+        assertTrue("Expected standout score >= 65, got ${top.score}", top.score >= 65)
+        assertTrue(
+            "Expected scream or body motion explanation, got: ${top.reason}",
+            top.reason.contains("grito", ignoreCase = true) || top.reason.contains("movimenta", ignoreCase = true)
+        )
+    }
 }

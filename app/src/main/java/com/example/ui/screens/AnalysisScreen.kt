@@ -84,7 +84,8 @@ fun AnalysisScreen(
     onSelectAllClips: (String, Boolean) -> Unit,
     onOpenClipInEditor: (String) -> Unit,
     onDeleteClip: (String) -> Unit,
-    onGoToExports: () -> Unit
+    onGoToExports: () -> Unit,
+    onGoToImport: () -> Unit = {}
 ) {
     val activeVideo = uiState.activeVideo
     var silenceDb by remember(uiState.settings.silenceDb) { mutableIntStateOf(uiState.settings.silenceDb) }
@@ -307,8 +308,17 @@ fun AnalysisScreen(
                         Text("Analisar Vídeo Localmente")
                     }
 
+                    if (activeVideo == null) {
+                        OutlinedButton(
+                            onClick = onGoToImport,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Importar Vídeo Primeiro")
+                        }
+                    }
+
                     Text(
-                        text = "Análise local por gancho inicial (3s), energia de fala, variação/clímax, silêncios e movimento visual — com duração exata preservada.",
+                        text = "Análise local inteligente de gritos/picos de voz, movimentação corporal, gancho inicial (3s) e cortes de cena — com duração exata preservada.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

@@ -246,6 +246,12 @@ fun ExportsAndSettingsScreen(
                                 }
                             }
                         }
+                    } else {
+                        Text(
+                            text = "Nenhum clipe salvo ainda. Use a aba Análise ou corte manualmente no Editor.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
 
                     Button(
@@ -562,7 +568,10 @@ private fun ExportPreviewDialog(
     }
 
     LaunchedEffect(targetUri) {
-        if (targetUri == null || !MediaProbe.isVideoUriReadable(context, targetUri)) {
+        val readable = targetUri != null && kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            MediaProbe.isVideoUriReadable(context, targetUri)
+        }
+        if (targetUri == null || !readable) {
             isBuffering = false
             previewError = "O arquivo exportado não foi encontrado no armazenamento."
         } else {

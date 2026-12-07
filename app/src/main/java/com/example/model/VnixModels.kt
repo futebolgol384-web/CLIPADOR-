@@ -106,9 +106,9 @@ enum class AnalysisFocusMode(
     val label: String,
     val description: String
 ) {
-    BALANCED("balanced", "Equilibrado", "Combina fala, picos de áudio, ação visual e ganchos"),
-    SPEECH("speech", "Foco em Fala / Humor", "Prioriza conversas claras, risadas, reações e ganchos iniciais"),
-    ACTION("action", "Foco em Ação / Jogo", "Prioriza movimentação rápida, cortes de cena e clímax visual");
+    BALANCED("balanced", "Equilibrado", "Combina gritos, movimentação corporal, fala e ganchos iniciais"),
+    SPEECH("speech", "Gritos e Reações", "Prioriza gritos, risadas, picos de voz, falas fortes e ganchos"),
+    ACTION("action", "Movimento e Jogo", "Prioriza movimentação corporal intensa, jogadas e cortes de cena");
 
     companion object {
         fun fromId(id: String): AnalysisFocusMode = entries.firstOrNull { it.id == id } ?: BALANCED

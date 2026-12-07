@@ -295,7 +295,8 @@ fun VnixStudioApp(viewModel: VnixViewModel) {
                                         navigateToTab(EditorRoute)
                                     },
                                     onDeleteClip = { clipId -> viewModel.deleteClip(clipId) },
-                                    onGoToExports = { navigateToTab(ExportsRoute) }
+                                    onGoToExports = { navigateToTab(ExportsRoute) },
+                                    onGoToImport = { navigateToTab(ImportRoute) }
                                 )
                             }
 
@@ -304,9 +305,7 @@ fun VnixStudioApp(viewModel: VnixViewModel) {
                                     uiState = uiState,
                                     onSelectVideo = { vidId -> viewModel.selectVideo(vidId) },
                                     onSelectClip = { clipId -> viewModel.selectClip(clipId) },
-                                    onRecalculateTrack = { vidId, s, e ->
-                                        viewModel.recalculateMotionTrack(vidId, s, e)
-                                    },
+                                    onGoToImport = { navigateToTab(ImportRoute) },
                                     onDetectSpeechSlots = { vidId, s, e, cb ->
                                         viewModel.detectCaptionSpeechSlots(vidId, s, e, cb)
                                     },

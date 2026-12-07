@@ -63,7 +63,7 @@ data class ClipEntity(
     val offsetX: Float = 0.0f,
     val offsetY: Float = 0.0f,
     val keyframesJson: String? = null,
-    val layoutMode: String = "normal",
+    val layoutMode: String = "split",
     val splitJson: String? = null,
     val captionsJson: String? = null,
     val captionStyleJson: String? = null,

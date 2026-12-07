@@ -315,11 +315,20 @@ class VnixViewModel(application: Application) : AndroidViewModel(application) {
                 analysisJson = repository.encodeAnalysis(output.analysisData)
             )
             repository.saveVideo(updatedVideo)
-            repository.replaceAutoClips(video.id, output.autoClips)
-            output.autoClips.firstOrNull()?.let { first ->
+            val defaultSplitJson = repository.encodeSplitLayout(
+                SplitLayoutHelper.defaultLayout(video.width, video.height)
+            )
+            val splitReadyClips = output.autoClips.map { c ->
+                c.copy(
+                    layoutMode = SplitLayoutHelper.MODE_SPLIT,
+                    splitJson = defaultSplitJson
+                )
+            }
+            repository.replaceAutoClips(video.id, splitReadyClips)
+            splitReadyClips.firstOrNull()?.let { first ->
                 activeClipIdFlow.value = first.id
             }
-            emitToast("Análise concluída: ${output.autoClips.size} momentos sugeridos!")
+            emitToast("Análise concluída: ${splitReadyClips.size} momentos sugeridos!")
         }
     }
 
@@ -489,7 +498,7 @@ class VnixViewModel(application: Application) : AndroidViewModel(application) {
         zoom: Float,
         offsetX: Float,
         offsetY: Float,
-        layoutMode: String = SplitLayoutHelper.MODE_NORMAL,
+        layoutMode: String = SplitLayoutHelper.MODE_SPLIT,
         splitLayout: SplitLayout = SplitLayout(),
         captions: List<CaptionSegment> = emptyList(),
         captionStyle: CaptionStyle = CaptionStyle()
@@ -498,10 +507,10 @@ class VnixViewModel(application: Application) : AndroidViewModel(application) {
         val clampedStart = startSec.coerceIn(0f, (video.durationSec - 0.5f).coerceAtLeast(0f))
         val clampedEnd = endSec.coerceIn(clampedStart + 0.5f, video.durationSec)
         val existing = clipId?.let { repository.getClip(it) }
-        val normalizedMode = if (layoutMode == SplitLayoutHelper.MODE_SPLIT) {
-            SplitLayoutHelper.MODE_SPLIT
-        } else {
+        val normalizedMode = if (layoutMode == SplitLayoutHelper.MODE_NORMAL) {
             SplitLayoutHelper.MODE_NORMAL
+        } else {
+            SplitLayoutHelper.MODE_SPLIT
         }
         val track = activeTrackFlow.value
         val keyframesJson = if (track.isNotEmpty()) repository.encodeKeyframes(track) else existing?.keyframesJson
@@ -563,7 +572,7 @@ class VnixViewModel(application: Application) : AndroidViewModel(application) {
         zoom: Float,
         offsetX: Float,
         offsetY: Float,
-        layoutMode: String = SplitLayoutHelper.MODE_NORMAL,
+        layoutMode: String = SplitLayoutHelper.MODE_SPLIT,
         splitLayout: SplitLayout = SplitLayout(),
         captions: List<CaptionSegment> = emptyList(),
         captionStyle: CaptionStyle = CaptionStyle()
@@ -637,7 +646,7 @@ class VnixViewModel(application: Application) : AndroidViewModel(application) {
         zoom: Float,
         offsetX: Float,
         offsetY: Float,
-        layoutMode: String = SplitLayoutHelper.MODE_NORMAL,
+        layoutMode: String = SplitLayoutHelper.MODE_SPLIT,
         splitLayout: SplitLayout = SplitLayout(),
         captions: List<CaptionSegment> = emptyList(),
         captionStyle: CaptionStyle = CaptionStyle(),

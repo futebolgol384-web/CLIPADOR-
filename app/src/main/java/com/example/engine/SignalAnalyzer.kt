@@ -12,6 +12,7 @@ import com.example.model.AnalysisResultData
 import com.example.model.ClipIndicators
 import com.example.model.SceneEvent
 import com.example.model.SilenceInterval
+import com.example.model.SplitLayoutHelper
 import com.example.model.StudioSettings
 import com.example.model.TimelinePoint
 import kotlinx.coroutines.Dispatchers
@@ -67,7 +68,7 @@ object SignalAnalyzer {
         var measuredAudioBins = 0
 
         if (hasAudio) {
-            onProgress(6, "Analisando volume RMS, picos e silêncios do áudio...")
+            onProgress(6, "Analisando voz, gritos e picos do áudio...")
             measuredAudioBins = analyzeAudioTrack(
                 context = context,
                 uri = uri,
@@ -79,12 +80,30 @@ object SignalAnalyzer {
                 rmsOut = rmsSec,
                 peakOut = peakSec,
                 silenceOut = silenceIntervals,
-                onProgress = { p -> onProgress(6 + (p * 0.42f).toInt(), "Decodificando sinal de áudio... $p%") }
+                onProgress = { p ->
+                    onProgress(6 + (p * 0.34f).toInt(), "Detectando gritos e falas... $p%")
+                }
             )
         }
 
         coroutineContext.ensureActive()
-        onProgress(50, "Detectando mudanças de cena e movimentação visual...")
+        val sortedRms = rmsSec.sorted()
+        val rmsLow = sortedRms[(sortedRms.size * 0.15f).toInt().coerceIn(0, sortedRms.lastIndex)]
+        val rmsHigh = sortedRms[(sortedRms.size * 0.92f).toInt().coerceIn(0, sortedRms.lastIndex)]
+        val peakMaxDb = peakSec.maxOrNull() ?: -60f
+        val effectiveHasAudio = hasAudio && measuredAudioBins > 0 && peakMaxDb > -56f && rmsHigh > -58f
+        if (!effectiveHasAudio) {
+            silenceIntervals.clear()
+        }
+
+        // Identify top acoustic climax timestamps so visual analysis also inspects body movement right there
+        val topAcousticPeakSecs = if (effectiveHasAudio) {
+            findTopAudioPeakSeconds(rmsSec, peakSec, limit = if (settings.liteMode) 4 else 7)
+        } else {
+            emptyList()
+        }
+
+        onProgress(42, "Analisando movimentação corporal e mudanças de cena...")
 
         val motionSec = FloatArray(numBins)
         val sceneBins = FloatArray(numBins)
@@ -96,25 +115,20 @@ object SignalAnalyzer {
             durationSec = dur,
             numBins = numBins,
             liteMode = settings.liteMode,
+            hasAudio = effectiveHasAudio,
+            extraTargetSecs = topAcousticPeakSecs,
             motionOut = motionSec,
             sceneBinsOut = sceneBins,
             sceneEventsOut = sceneEvents,
-            onProgress = { p -> onProgress(50 + (p * 0.38f).toInt(), "Analisando cenas e movimento... $p%") }
+            onProgress = { p ->
+                onProgress(42 + (p * 0.46f).toInt(), "Detectando movimentação e cenas... $p%")
+            }
         )
 
         coroutineContext.ensureActive()
-        onProgress(90, "Calculando pontuação dos melhores momentos...")
+        onProgress(90, "Pontuando melhores momentos (gritos + movimento)...")
 
-        val sortedRms = rmsSec.sorted()
-        val rmsLow = sortedRms[(sortedRms.size * 0.15f).toInt().coerceIn(0, sortedRms.lastIndex)]
-        val rmsHigh = sortedRms[(sortedRms.size * 0.92f).toInt().coerceIn(0, sortedRms.lastIndex)]
-        val peakMaxDb = peakSec.maxOrNull() ?: -60f
-        val effectiveHasAudio = hasAudio && measuredAudioBins > 0 && peakMaxDb > -56f && rmsHigh > -58f
-        if (!effectiveHasAudio) {
-            silenceIntervals.clear()
-        }
         val rmsSpan = max(4.5f, rmsHigh - rmsLow)
-
         val silenceSec = FloatArray(numBins)
         for (s in silenceIntervals) {
             val b0 = floor(s.startSec).toInt().coerceIn(0, numBins - 1)
@@ -126,7 +140,7 @@ object SignalAnalyzer {
         }
 
         val sortedMot = motionSec.sorted()
-        val motHigh = max(0.10f, sortedMot[(sortedMot.size * 0.90f).toInt().coerceIn(0, sortedMot.lastIndex)])
+        val motHigh = max(0.08f, sortedMot[(sortedMot.size * 0.90f).toInt().coerceIn(0, sortedMot.lastIndex)])
 
         val timeline = ArrayList<TimelinePoint>(numBins)
         for (b in 0 until numBins) {
@@ -136,9 +150,9 @@ object SignalAnalyzer {
             val scN = (sceneBins[b] / 2f).coerceIn(0f, 1f)
             val silN = silenceSec[b].coerceIn(0f, 1f)
             val act = if (effectiveHasAudio) {
-                0.40f * rmsN + 0.25f * peakN + 0.20f * motN + 0.15f * (1f - silN)
+                0.34f * rmsN + 0.30f * peakN + 0.24f * motN + 0.12f * (1f - silN)
             } else {
-                0.70f * motN + 0.30f * scN
+                0.75f * motN + 0.25f * scN
             }
             timeline.add(
                 TimelinePoint(
@@ -200,15 +214,41 @@ object SignalAnalyzer {
                 reason = cand.reason,
                 selected = false,
                 resolution = settings.defaultResolution.id,
-                autoFollow = true,
+                autoFollow = false,
                 zoom = 1.0f,
                 offsetX = 0f,
-                offsetY = 0f
+                offsetY = 0f,
+                layoutMode = SplitLayoutHelper.MODE_SPLIT
             )
         }
 
         onProgress(100, "Análise concluída (${autoClips.size} momentos detectados).")
         FullAnalysisOutput(analysisData = analysisData, autoClips = autoClips)
+    }
+
+    private fun findTopAudioPeakSeconds(
+        rmsSec: FloatArray,
+        peakSec: FloatArray,
+        limit: Int
+    ): List<Float> {
+        if (rmsSec.isEmpty() || limit <= 0) return emptyList()
+        val sortedRms = rmsSec.sorted()
+        val medianRms = sortedRms[sortedRms.size / 2]
+        val scores = FloatArray(rmsSec.size) { i ->
+            val rmsJump = (rmsSec[i] - medianRms).coerceAtLeast(0f)
+            val peakJump = (peakSec[i] - medianRms).coerceAtLeast(0f)
+            rmsJump * 0.55f + peakJump * 0.45f
+        }
+        val ranked = scores.indices.sortedByDescending { scores[it] }
+        val chosen = mutableListOf<Int>()
+        for (idx in ranked) {
+            if (chosen.size >= limit) break
+            if (scores[idx] < 2.5f && chosen.isNotEmpty()) break
+            if (chosen.none { abs(it - idx) < 6 }) {
+                chosen.add(idx)
+            }
+        }
+        return chosen.sorted().map { it.toFloat() }
     }
 
     private suspend fun analyzeAudioTrack(
@@ -224,6 +264,9 @@ object SignalAnalyzer {
         silenceOut: MutableList<SilenceInterval>,
         onProgress: (Int) -> Unit
     ): Int {
+        if (com.example.media.MediaProbe.isAdaptiveStreamUrl(uri.toString())) {
+            return 0
+        }
         val extractor = MediaExtractor()
         var codec: MediaCodec? = null
         val binSumSq = DoubleArray(numBins)
@@ -248,10 +291,10 @@ object SignalAnalyzer {
             extractor.selectTrack(audioIdx)
             val mime = audioFormat.getString(MediaFormat.KEY_MIME) ?: return 0
             var sampleRate = if (audioFormat.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
-                audioFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                audioFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE).coerceAtLeast(8000)
             } else 44100
             var channelCount = if (audioFormat.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
-                audioFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                audioFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceAtLeast(1)
             } else 2
 
             codec = MediaCodec.createDecoderByType(mime)
@@ -259,8 +302,9 @@ object SignalAnalyzer {
             codec.start()
 
             val bufferInfo = MediaCodec.BufferInfo()
-            val frameStride = if (liteMode) 10 else 5
-            val invSampleRate = 1f / max(8000, sampleRate)
+            // High-speed subsampling: at 44.1kHz, stride 24/40 still yields >1,100 samples/sec
+            val frameStride = if (liteMode) 40 else 24
+            var invSampleRate = 1f / sampleRate
 
             fun accumulateOutputBuffer(outBuf: java.nio.ByteBuffer, size: Int, offset: Int, ptsUs: Long) {
                 if (size <= 0) return
@@ -268,16 +312,22 @@ object SignalAnalyzer {
                 outBuf.limit(offset + size)
                 val shortBuf = outBuf.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
                 val ptsSec = (ptsUs / 1_000_000f).coerceAtLeast(0f)
-                val totalFrames = shortBuf.remaining() / max(1, channelCount)
                 val ch = max(1, channelCount)
+                val totalFrames = shortBuf.remaining() / ch
                 var f = 0
                 while (f < totalFrames) {
-                    var monoSample = 0f
                     val baseIdx = f * ch
-                    for (c in 0 until ch) {
-                        monoSample += shortBuf.get(baseIdx + c) / 32768f
+                    var monoSample = 0f
+                    if (ch == 1) {
+                        monoSample = shortBuf.get(baseIdx) / 32768f
+                    } else if (ch == 2) {
+                        monoSample = (shortBuf.get(baseIdx) + shortBuf.get(baseIdx + 1)) / 65536f
+                    } else {
+                        for (c in 0 until ch) {
+                            monoSample += shortBuf.get(baseIdx + c) / 32768f
+                        }
+                        monoSample /= ch
                     }
-                    monoSample /= ch
                     val tSec = ptsSec + f * invSampleRate
                     val bin = tSec.toInt().coerceIn(0, numBins - 1)
                     val sq = (monoSample * monoSample).toDouble()
@@ -289,7 +339,7 @@ object SignalAnalyzer {
                 }
             }
 
-            if (durationSec <= 300f) {
+            if (durationSec <= 180f) {
                 var sawInputEos = false
                 var sawOutputEos = false
                 var lastReportedPct = -1
@@ -298,7 +348,7 @@ object SignalAnalyzer {
                     coroutineContext.ensureActive()
 
                     if (!sawInputEos) {
-                        val inIdx = codec.dequeueInputBuffer(5_000)
+                        val inIdx = codec.dequeueInputBuffer(1_500)
                         if (inIdx >= 0) {
                             val inBuf = codec.getInputBuffer(inIdx)
                             val sampleSize = if (inBuf != null) extractor.readSampleData(inBuf, 0) else -1
@@ -313,7 +363,7 @@ object SignalAnalyzer {
                         }
                     }
 
-                    val outIdx = codec.dequeueOutputBuffer(bufferInfo, 5_000)
+                    val outIdx = codec.dequeueOutputBuffer(bufferInfo, 1_500)
                     if (outIdx >= 0) {
                         if (bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) {
                             sawOutputEos = true
@@ -323,7 +373,7 @@ object SignalAnalyzer {
                             accumulateOutputBuffer(outBuf, bufferInfo.size, bufferInfo.offset, bufferInfo.presentationTimeUs)
                             val ptsSec = (bufferInfo.presentationTimeUs / 1_000_000f).coerceAtLeast(0f)
                             val pct = ((ptsSec / durationSec) * 100f).toInt().coerceIn(0, 100)
-                            if (pct >= lastReportedPct + 5) {
+                            if (pct >= lastReportedPct + 8) {
                                 lastReportedPct = pct
                                 onProgress(pct)
                             }
@@ -332,19 +382,20 @@ object SignalAnalyzer {
                     } else if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                         val newFmt = codec.outputFormat
                         if (newFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
-                            sampleRate = newFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                            sampleRate = newFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE).coerceAtLeast(8000)
+                            invSampleRate = 1f / sampleRate
                         }
                         if (newFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
-                            channelCount = newFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                            channelCount = newFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceAtLeast(1)
                         }
                     }
                 }
             } else {
-                // For long videos (> 5 min), sample evenly spaced 1.8s windows across full duration
-                val maxWindows = if (liteMode) 80 else 120
-                val minWindows = if (liteMode) 48 else 65
-                val windowCount = ceil((durationSec / 8f).toDouble()).toInt().coerceIn(minWindows, maxWindows)
-                val scanSpan = (durationSec - 1.8f).coerceAtLeast(1f)
+                // Fast seeked windows for long VODs/streams (> 3 min)
+                val maxWindows = if (liteMode) 48 else 80
+                val minWindows = if (liteMode) 32 else 48
+                val windowCount = ceil((durationSec / 7f).toDouble()).toInt().coerceIn(minWindows, maxWindows)
+                val scanSpan = (durationSec - 1.6f).coerceAtLeast(1f)
                 val stepSec = scanSpan / windowCount
                 for (wIdx in 0 until windowCount) {
                     coroutineContext.ensureActive()
@@ -356,11 +407,11 @@ object SignalAnalyzer {
                     var windowBuffers = 0
                     var idleIters = 0
                     var loopCount = 0
-                    val windowEndSec = (wStartSec + 1.8f).coerceAtMost(durationSec)
-                    while (windowBuffers < 95 && idleIters < 40 && loopCount < 320) {
+                    val windowEndSec = (wStartSec + 1.6f).coerceAtMost(durationSec)
+                    while (windowBuffers < 58 && idleIters < 28 && loopCount < 200) {
                         coroutineContext.ensureActive()
                         loopCount++
-                        val inIdx = codec.dequeueInputBuffer(3_000)
+                        val inIdx = codec.dequeueInputBuffer(1_200)
                         if (inIdx >= 0) {
                             idleIters = 0
                             val inBuf = codec.getInputBuffer(inIdx)
@@ -372,7 +423,7 @@ object SignalAnalyzer {
                             codec.queueInputBuffer(inIdx, 0, sampleSize, pts, 0)
                             extractor.advance()
                         }
-                        val outIdx = codec.dequeueOutputBuffer(bufferInfo, 3_000)
+                        val outIdx = codec.dequeueOutputBuffer(bufferInfo, 1_200)
                         if (outIdx >= 0) {
                             idleIters = 0
                             val outBuf = codec.getOutputBuffer(outIdx)
@@ -387,28 +438,28 @@ object SignalAnalyzer {
                         } else if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                             val newFmt = codec.outputFormat
                             if (newFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
-                                sampleRate = newFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                                sampleRate = newFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE).coerceAtLeast(8000)
+                                invSampleRate = 1f / sampleRate
                             }
                             if (newFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
-                                channelCount = newFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                                channelCount = newFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceAtLeast(1)
                             }
                         } else if (inIdx < 0) {
                             idleIters++
                         }
                     }
-                    if (wIdx % 3 == 0 || wIdx == windowCount - 1) {
+                    if (wIdx % 4 == 0 || wIdx == windowCount - 1) {
                         onProgress(((wIdx + 1) * 100) / windowCount)
                     }
                 }
             }
         } catch (_: Exception) {
-            // Audio decode failed on unsupported stream; continue with visual-only analysis
+            // Audio decode failed on unsupported stream; continue with visual analysis
         } finally {
             runCatching { codec?.stop(); codec?.release() }
             runCatching { extractor.release() }
         }
 
-        // Convert sampled bin averages to dB and linearly interpolate any unsampled gap bins
         val measuredIndices = mutableListOf<Int>()
         for (b in 0 until numBins) {
             if (binCounts[b] > 0) {
@@ -479,17 +530,14 @@ object SignalAnalyzer {
         val p15 = sorted[(sorted.size * 0.15f).toInt().coerceIn(0, sorted.lastIndex)]
         val p90 = sorted[(sorted.size * 0.90f).toInt().coerceIn(0, sorted.lastIndex)]
         val userDb = userSilenceDb.toFloat()
-        // If most of the video clearly exceeds the user threshold, honor it directly.
         if (p90 >= userDb + 4.5f) {
             val activeCount = rmsSec.count { it >= userDb }
             if (activeCount >= (rmsSec.size * 0.18f).toInt()) {
                 return userDb
             }
         }
-        // Quieter recording: anchor threshold cleanly between noise floor (p15) and speech band (p90).
         val dynamicRange = p90 - p15
         if (dynamicRange < 2.5f) {
-            // Very flat track; classify as silence only if genuinely near digital floor.
             return min(userDb, p90 - 4f).coerceIn(-58f, -12f)
         }
         val floorBased = p15 + dynamicRange * 0.28f
@@ -497,73 +545,150 @@ object SignalAnalyzer {
         return min(userDb, max(floorBased, speechCeiling)).coerceIn(-58f, -12f)
     }
 
+    /**
+     * Measures genuine intra-scene body movement by comparing close frame pairs (t vs t + 0.45s)
+     * across checkpoints + targeted acoustic peak moments, instead of comparing frames 30s apart.
+     */
     private suspend fun analyzeVisualSignal(
         context: Context,
         uri: Uri,
         durationSec: Float,
         numBins: Int,
         liteMode: Boolean,
+        hasAudio: Boolean,
+        extraTargetSecs: List<Float>,
         motionOut: FloatArray,
         sceneBinsOut: FloatArray,
         sceneEventsOut: MutableList<SceneEvent>,
         onProgress: (Int) -> Unit
     ) {
-        val w = if (liteMode) 48 else 64
-        val h = if (liteMode) 27 else 36
-        val frameSize = w * h
-        val sampleCount = if (liteMode) {
-            ceil(durationSec * 0.6f).toInt().coerceIn(10, 28)
-        } else {
-            ceil(durationSec).toInt().coerceIn(16, 64)
+        if (com.example.media.MediaProbe.isAdaptiveStreamUrl(uri.toString())) {
+            return
         }
-        val stepSec = durationSec / sampleCount
+
+        val w = if (liteMode) 36 else 44
+        val h = if (liteMode) 20 else 25
+        val frameSize = w * h
+
+        val baseGridCount = when {
+            !hasAudio && liteMode -> 16
+            !hasAudio -> 26
+            liteMode -> 12
+            else -> 18
+        }
+        val checkpoints = linkedSetOf<Float>()
+        val usableDur = (durationSec - 0.55f).coerceAtLeast(0.1f)
+        for (i in 0 until baseGridCount) {
+            val t = ((i + 0.5f) / baseGridCount) * usableDur
+            checkpoints.add((t * 2f).roundToInt() / 2f)
+        }
+        for (peakT in extraTargetSecs) {
+            val clamped = peakT.coerceIn(0f, usableDur)
+            if (checkpoints.none { abs(it - clamped) < 3.5f }) {
+                checkpoints.add(clamped)
+            }
+        }
+        val sortedCheckpoints = checkpoints.sorted()
 
         val motionAccum = FloatArray(numBins)
         val motionCounts = IntArray(numBins)
 
         val retriever = MediaMetadataRetriever()
-        var prevLuma: IntArray? = null
+        var prevCheckpointLuma: IntArray? = null
         try {
             com.example.media.MediaProbe.setRetrieverDataSource(retriever, context, uri)
-            for (idx in 0 until sampleCount) {
+            for ((idx, tSec) in sortedCheckpoints.withIndex()) {
                 coroutineContext.ensureActive()
-                val tSec = (idx * stepSec).coerceAtMost(durationSec - 0.05f).coerceAtLeast(0f)
-                val luma = MotionTracker.extractLumaGrid(
+                val tA = tSec.coerceIn(0f, usableDur)
+                val tB = (tA + 0.45f).coerceAtMost(durationSec - 0.05f)
+
+                val lumaA = MotionTracker.extractLumaGrid(
                     retriever = retriever,
-                    timeUs = (tSec * 1_000_000f).toLong(),
+                    timeUs = (tA * 1_000_000f).toLong(),
+                    w = w,
+                    h = h,
+                    closestSync = false
+                ) ?: MotionTracker.extractLumaGrid(
+                    retriever = retriever,
+                    timeUs = (tA * 1_000_000f).toLong(),
                     w = w,
                     h = h,
                     closestSync = true
                 )
-                if (luma != null) {
-                    if (prevLuma != null) {
-                        var diffAcc = 0L
-                        var highDiffPixels = 0
-                        for (i in 0 until frameSize) {
-                            val d = abs(luma[i] - prevLuma[i])
-                            diffAcc += d
-                            if (d > 42) highDiffPixels++
-                        }
-                        val mot = ((diffAcc.toFloat() / frameSize) / 30f).coerceIn(0f, 1f)
-                        val bin = tSec.toInt().coerceIn(0, numBins - 1)
-                        motionAccum[bin] += mot
-                        motionCounts[bin]++
 
-                        val sceneFraction = highDiffPixels.toFloat() / frameSize
-                        if (sceneFraction > 0.34f || mot > 0.62f) {
+                val lumaB = if (tB - tA >= 0.25f) {
+                    MotionTracker.extractLumaGrid(
+                        retriever = retriever,
+                        timeUs = (tB * 1_000_000f).toLong(),
+                        w = w,
+                        h = h,
+                        closestSync = false
+                    )
+                } else null
+
+                if (lumaA != null) {
+                    val bin = tA.toInt().coerceIn(0, numBins - 1)
+
+                    // 1. Real body / gameplay movement inside [tA .. tA+0.45s]
+                    if (lumaB != null) {
+                        var sumA = 0L
+                        var sumB = 0L
+                        for (i in 0 until frameSize) {
+                            sumA += lumaA[i]
+                            sumB += lumaB[i]
+                        }
+                        val meanDelta = ((sumB - sumA).toFloat() / frameSize).roundToInt()
+
+                        var compDiffAcc = 0L
+                        var activeMovingPixels = 0
+                        for (i in 0 until frameSize) {
+                            val d = abs((lumaB[i] - lumaA[i]) - meanDelta)
+                            compDiffAcc += d
+                            if (d > 16) activeMovingPixels++
+                        }
+
+                        val avgCompDiff = compDiffAcc.toFloat() / frameSize
+                        val moveCoverage = activeMovingPixels.toFloat() / frameSize
+
+                        // If > 76% of pixels jumped sharply inside 0.45s, it's a hard cut rather than pure body motion
+                        val localBodyMotion = if (moveCoverage > 0.76f && avgCompDiff > 32f) {
                             sceneBinsOut[bin] += 1f
                             sceneEventsOut.add(
                                 SceneEvent(
-                                    timeSec = (tSec * 100f).roundToInt() / 100f,
-                                    score = max(sceneFraction, mot).coerceIn(0f, 1f)
+                                    timeSec = (tA * 100f).roundToInt() / 100f,
+                                    score = moveCoverage.coerceIn(0f, 1f)
+                                )
+                            )
+                            0.55f
+                        } else {
+                            // Combine amplitude + active pixel area so gesturing/leaning/jumping registers strongly
+                            val ampScore = (avgCompDiff / 22f).coerceIn(0f, 1f)
+                            val areaScore = (moveCoverage / 0.42f).coerceIn(0f, 1f)
+                            (0.55f * ampScore + 0.45f * areaScore).coerceIn(0f, 1f)
+                        }
+
+                        motionAccum[bin] += localBodyMotion
+                        motionCounts[bin]++
+                    }
+
+                    // 2. Coarse 4x4 layout comparison across checkpoints for true camera/scene cuts
+                    if (prevCheckpointLuma != null) {
+                        val cutScore = computeCoarseBlockCutScore(prevCheckpointLuma, lumaA, w, h)
+                        if (cutScore > 0.36f) {
+                            sceneBinsOut[bin] += 1f
+                            sceneEventsOut.add(
+                                SceneEvent(
+                                    timeSec = (tA * 100f).roundToInt() / 100f,
+                                    score = cutScore.coerceIn(0f, 1f)
                                 )
                             )
                         }
                     }
-                    prevLuma = luma
+                    prevCheckpointLuma = lumaB ?: lumaA
                 }
-                if (idx % 4 == 0 || idx == sampleCount - 1) {
-                    onProgress(((idx + 1) * 100) / sampleCount)
+
+                if (idx % 2 == 0 || idx == sortedCheckpoints.lastIndex) {
+                    onProgress(((idx + 1) * 100) / sortedCheckpoints.size.coerceAtLeast(1))
                 }
             }
         } catch (_: Exception) {
@@ -572,7 +697,6 @@ object SignalAnalyzer {
             runCatching { retriever.release() }
         }
 
-        // Fill sampled bins and interpolate sparse bins when duration > sampleCount/2
         val measuredMotion = mutableListOf<Int>()
         for (b in 0 until numBins) {
             if (motionCounts[b] > 0) {
@@ -595,6 +719,46 @@ object SignalAnalyzer {
             val lastM = measuredMotion.last()
             for (b in (lastM + 1) until numBins) motionOut[b] = motionOut[lastM]
         }
+    }
+
+    private fun computeCoarseBlockCutScore(a: IntArray, b: IntArray, w: Int, h: Int): Float {
+        val gridCols = 4
+        val gridRows = 4
+        val cellW = (w / gridCols).coerceAtLeast(1)
+        val cellH = (h / gridRows).coerceAtLeast(1)
+        var changedBlocks = 0
+        var totalDiff = 0f
+        var blocks = 0
+        for (gr in 0 until gridRows) {
+            for (gc in 0 until gridCols) {
+                var sumA = 0L
+                var sumB = 0L
+                var cnt = 0
+                val y0 = gr * cellH
+                val y1 = min(h, y0 + cellH)
+                val x0 = gc * cellW
+                val x1 = min(w, x0 + cellW)
+                for (y in y0 until y1) {
+                    val row = y * w
+                    for (x in x0 until x1) {
+                        val idx = row + x
+                        sumA += a[idx]
+                        sumB += b[idx]
+                        cnt++
+                    }
+                }
+                if (cnt > 0) {
+                    val diff = abs((sumA - sumB).toFloat() / cnt)
+                    totalDiff += diff
+                    if (diff > 30f) changedBlocks++
+                    blocks++
+                }
+            }
+        }
+        if (blocks == 0) return 0f
+        val meanBlockDiffN = ((totalDiff / blocks) / 55f).coerceIn(0f, 1f)
+        val blockFrac = changedBlocks.toFloat() / blocks
+        return (0.5f * meanBlockDiffN + 0.5f * blockFrac).coerceIn(0f, 1f)
     }
 
     fun scoreCandidateWindows(
@@ -631,14 +795,62 @@ object SignalAnalyzer {
             ).distinct().sorted()
         }
 
-        // 1-second resolution up to 7 min so candidates hit exact speech/hook onsets
+        // Compute baseline normal-speech RMS and per-second scream + body-movement signals
+        val activeRmsSamples = (0 until n).filter { silenceSec[it] < 0.5f }.map { rmsSec[it] }
+        val sortedBaselineSource = (if (activeRmsSamples.size >= 4) activeRmsSamples else rmsSec.toList()).sorted()
+        val baselineRms = sortedBaselineSource[(sortedBaselineSource.size * 0.50f).toInt().coerceIn(0, sortedBaselineSource.lastIndex)]
+
+        val screamSec = FloatArray(n)
+        val motNormSec = FloatArray(n) { i -> (motionSec[i] / motHigh).coerceIn(0f, 1f) }
+        val excitementSec = FloatArray(n)
+        for (i in 0 until n) {
+            if (hasAudio) {
+                val rmsSurge = ((rmsSec[i] - baselineRms) / 10f).coerceIn(0f, 1.3f)
+                val peakSurge = ((peakSec[i] - baselineRms - 3f) / 13f).coerceIn(0f, 1.3f)
+                val loudAbs = ((peakSec[i] + 10f) / 9f).coerceIn(0f, 1f)
+                val silenceDamp = (1f - silenceSec[i] * 0.65f).coerceIn(0.25f, 1f)
+                val sc = ((0.44f * peakSurge + 0.36f * rmsSurge + 0.20f * loudAbs) * silenceDamp).coerceIn(0f, 1f)
+                screamSec[i] = sc
+                excitementSec[i] = (0.62f * sc + 0.38f * motNormSec[i]).coerceIn(0f, 1f)
+            } else {
+                excitementSec[i] = motNormSec[i]
+            }
+        }
+
+        // Pick top excitement peaks for smart event-anchored windows (so screams/action aren't cut off!)
+        val topPeaks = excitementSec.indices
+            .sortedByDescending { excitementSec[it] }
+            .filter { excitementSec[it] >= 0.40f }
+        val eventPeakIndices = mutableListOf<Int>()
+        for (pIdx in topPeaks) {
+            if (eventPeakIndices.size >= 14) break
+            if (eventPeakIndices.none { abs(it - pIdx) < 6 }) {
+                eventPeakIndices.add(pIdx)
+            }
+        }
+
         val step = if (n <= 420) 1 else (safeTargetDur / 10).coerceIn(2, 4)
         val rawCandidates = mutableListOf<CandidateClip>()
 
         for (wDur in durList) {
             if (wDur > n) continue
-            var startI = 0
-            while (startI <= max(0, n - wDur)) {
+            val maxStartIdx = max(0, n - wDur)
+            val candidateStarts = linkedSetOf<Int>()
+
+            // Event-anchored starts: give ~20-35% build-up before the scream/body reaction hits
+            for (pIdx in eventPeakIndices) {
+                candidateStarts.add((pIdx - (wDur * 0.28f).roundToInt()).coerceIn(0, maxStartIdx))
+                candidateStarts.add((pIdx - (wDur * 0.14f).roundToInt()).coerceIn(0, maxStartIdx))
+                candidateStarts.add((pIdx - 2).coerceIn(0, maxStartIdx))
+            }
+
+            var gridI = 0
+            while (gridI <= maxStartIdx) {
+                candidateStarts.add(gridI)
+                gridI += step
+            }
+
+            for (startI in candidateStarts) {
                 val endI = min(n, startI + wDur)
                 val span = max(1, endI - startI)
 
@@ -649,6 +861,11 @@ object SignalAnalyzer {
                 var sumMot = 0f
                 var sceneCnt = 0f
 
+                var bestScream3s = 0f
+                var maxScream1s = 0f
+                var bestMot3s = 0f
+                var synergyBurst = 0f
+
                 for (i in startI until endI) {
                     sumRms += rmsSec[i]
                     sumPeak += peakSec[i]
@@ -656,6 +873,22 @@ object SignalAnalyzer {
                     sumSil += silenceSec[i]
                     sumMot += motionSec[i]
                     sceneCnt += sceneBins[i]
+
+                    if (screamSec[i] > maxScream1s) maxScream1s = screamSec[i]
+                    val winEnd3 = min(endI, i + 3)
+                    val winLen3 = max(1, winEnd3 - i)
+                    var s3 = 0f
+                    var m3 = 0f
+                    for (k in i until winEnd3) {
+                        s3 += screamSec[k]
+                        m3 += motNormSec[k]
+                    }
+                    s3 /= winLen3
+                    m3 /= winLen3
+                    if (s3 > bestScream3s) bestScream3s = s3
+                    if (m3 > bestMot3s) bestMot3s = m3
+                    val syn = min(s3, m3)
+                    if (syn > synergyBurst) synergyBurst = syn
                 }
 
                 val avgRms = sumRms / span
@@ -664,7 +897,7 @@ object SignalAnalyzer {
                 val activeRatio = (1f - silFrac).coerceIn(0f, 1f)
                 val avgMot = sumMot / span
 
-                // Hook strength in the opening 3 seconds (crucial for vertical retention)
+                // Hook strength in the opening 3 seconds
                 val hookLen = min(span, 3)
                 var hookRmsSum = 0f
                 var hookMotSum = 0f
@@ -678,12 +911,12 @@ object SignalAnalyzer {
                 val hookMotN = ((hookMotSum / hookLen) / motHigh).coerceIn(0f, 1f)
                 val hookActive = (1f - hookSilSum / hookLen).coerceIn(0f, 1f)
                 val hookN = if (hasAudio) {
-                    (0.55f * hookRmsN + 0.30f * hookActive + 0.15f * hookMotN).coerceIn(0f, 1f)
+                    (0.50f * hookRmsN + 0.30f * hookActive + 0.20f * hookMotN).coerceIn(0f, 1f)
                 } else {
                     hookMotN
                 }
 
-                // Energy dynamics / variance (rewards expressive peaks/laughter/reactions, penalizes flat drone)
+                // Energy dynamics / variance (expressive peaks vs flat drone)
                 var rmsVarSum = 0f
                 var bestBurst3s = -90f
                 for (i in startI until endI) {
@@ -695,11 +928,12 @@ object SignalAnalyzer {
                     }
                 }
                 val rmsStd = sqrt(rmsVarSum / span)
-                val rmsStdScale = max(2.2f, rmsSpan * 0.42f)
+                val rmsStdScale = max(2.0f, rmsSpan * 0.38f)
                 val dynamicsN = (rmsStd / rmsStdScale).coerceIn(0f, 1f)
                 val sustainedN = if (activeRatio >= 0.72f) ((activeRatio - 0.5f) * 2f).coerceIn(0f, 1f) else 0f
-                val expressiveOrSustained = max(dynamicsN, sustainedN * 0.78f)
+                val expressiveOrSustained = max(dynamicsN, sustainedN * 0.72f)
                 val climaxN = ((bestBurst3s - rmsLow) / rmsSpan).coerceIn(0f, 1f)
+                val screamN = (0.58f * bestScream3s + 0.42f * maxScream1s).coerceIn(0f, 1f)
 
                 val ctx0 = max(0, startI - 12)
                 val ctx1 = min(n, endI + 12)
@@ -709,29 +943,32 @@ object SignalAnalyzer {
                 val contrastN = ((avgRms - ctxRms + 3f) / 10f).coerceIn(0f, 1f)
 
                 val rmsN = ((avgRms - rmsLow) / rmsSpan).coerceIn(0f, 1f)
-                val peakN = (0.45f * ((avgPeak - rmsLow) / rmsSpan) + 0.30f * climaxN + 0.25f * contrastN).coerceIn(0f, 1f)
-                val motN = (avgMot / motHigh).coerceIn(0f, 1f)
+                val peakN = (0.35f * ((avgPeak - rmsLow) / rmsSpan) + 0.30f * climaxN + 0.20f * screamN + 0.15f * contrastN).coerceIn(0f, 1f)
+
+                val avgMotN = (avgMot / motHigh).coerceIn(0f, 1f)
+                val motN = (0.48f * avgMotN + 0.52f * bestMot3s).coerceIn(0f, 1f)
                 val sceneRate = sceneCnt / max(1f, span / 10f)
                 val sceneN = (sceneRate / 3f).coerceIn(0f, 1f)
 
                 var rawScore = if (hasAudio) {
-                    when (focusMode) {
+                    val base = when (focusMode) {
                         AnalysisFocusMode.SPEECH -> {
-                            0.26f * activeRatio + 0.24f * hookN + 0.20f * rmsN + 0.16f * expressiveOrSustained + 0.10f * peakN + 0.04f * motN
+                            0.24f * screamN + 0.22f * activeRatio + 0.20f * hookN + 0.16f * peakN + 0.10f * expressiveOrSustained + 0.08f * motN
                         }
                         AnalysisFocusMode.ACTION -> {
-                            0.32f * motN + 0.20f * sceneN + 0.20f * peakN + 0.16f * hookN + 0.12f * expressiveOrSustained
+                            0.36f * motN + 0.20f * screamN + 0.18f * sceneN + 0.14f * peakN + 0.12f * hookN
                         }
                         AnalysisFocusMode.BALANCED -> {
-                            0.22f * rmsN + 0.20f * peakN + 0.18f * activeRatio + 0.16f * hookN + 0.12f * expressiveOrSustained + 0.08f * motN + 0.04f * sceneN
+                            0.22f * screamN + 0.18f * motN + 0.16f * peakN + 0.14f * rmsN + 0.14f * activeRatio + 0.12f * hookN + 0.04f * sceneN
                         }
                     }
+                    // Synergy boost when a loud scream/reaction aligns with strong body movement
+                    base + (synergyBurst * 0.11f)
                 } else {
-                    0.55f * motN + 0.25f * sceneN + 0.20f * hookN
+                    0.60f * motN + 0.22f * sceneN + 0.18f * hookN
                 }
 
-                // Penalize openings that start in silence or clips with mostly dead air
-                if (hasAudio && hookSilSum / hookLen > 0.65f) rawScore *= 0.80f
+                if (hasAudio && hookSilSum / hookLen > 0.65f) rawScore *= 0.78f
                 if (hasAudio && activeRatio < 0.40f) rawScore *= 0.62f
 
                 var sT = startI.toFloat()
@@ -740,7 +977,6 @@ object SignalAnalyzer {
                     val requestedLen = min(durationSec, wDur.toFloat())
                     var bestStart = sT
                     var bestOnsetDist = Float.MAX_VALUE
-                    // Prefer starting right where silence ends (clean hook onset) within +-2.5s
                     for (sil in silenceIntervals) {
                         val d = abs(sil.endSec - sT)
                         if (d <= 2.5f && d < bestOnsetDist) {
@@ -748,7 +984,6 @@ object SignalAnalyzer {
                             bestStart = sil.endSec
                         }
                     }
-                    // If current start bin is silent and no silence-end matched, advance past silence up to 2s
                     if (bestOnsetDist == Float.MAX_VALUE && startI < n - 2 && silenceSec[startI] > 0.6f) {
                         for (shift in 1..2) {
                             if (startI + shift < n && silenceSec[startI + shift] <= 0.4f) {
@@ -781,11 +1016,13 @@ object SignalAnalyzer {
                 }
 
                 val reasons = mutableListOf<String>()
-                if (hasAudio && hookN >= 0.60f) reasons.add("gancho forte nos 3s iniciais")
-                if (hasAudio && dynamicsN >= 0.50f) reasons.add("variação expressiva (reação/ritmo)")
-                if (hasAudio && rmsN >= 0.55f) reasons.add("energia de áudio elevada (${"%.1f".format(avgRms)} dB)")
-                if (hasAudio && (peakN >= 0.62f || maxPeak > -6f)) reasons.add("clímax sonoro de ${"%.1f".format(maxPeak)} dB")
-                if (motN >= 0.50f) reasons.add("alta movimentação visual")
+                if (hasAudio && screamN >= 0.55f) reasons.add("grito / explosão de voz (${"%.1f".format(maxPeak)} dB)")
+                if (bestMot3s >= 0.55f || motN >= 0.52f) reasons.add("muita movimentação corporal")
+                if (hasAudio && hookN >= 0.62f) reasons.add("gancho forte nos 3s iniciais")
+                if (hasAudio && dynamicsN >= 0.48f && screamN < 0.55f) reasons.add("variação expressiva (reação/risada)")
+                if (hasAudio && (peakN >= 0.62f || maxPeak > -6f) && screamN < 0.55f) {
+                    reasons.add("clímax sonoro de ${"%.1f".format(maxPeak)} dB")
+                }
                 if (sceneCnt >= 2f) reasons.add("${sceneCnt.toInt()} cortes de cena")
                 if (hasAudio && reasons.size < 2) reasons.add("${(activeRatio * 100).roundToInt()}% de fala/áudio ativo")
                 if (reasons.isEmpty()) reasons.add("atividade combinada acima da média")
@@ -801,7 +1038,7 @@ object SignalAnalyzer {
                         score = prelimScore,
                         indicators = ClipIndicators(
                             audioEnergy = (rmsN * 100).roundToInt(),
-                            audioPeaks = (peakN * 100).roundToInt(),
+                            audioPeaks = (max(peakN, screamN) * 100).roundToInt(),
                             activeAudioPct = if (hasAudio) (activeRatio * 100).roundToInt() else 0,
                             visualMotion = (motN * 100).roundToInt(),
                             sceneActivity = (sceneN * 100).roundToInt(),
@@ -810,25 +1047,20 @@ object SignalAnalyzer {
                         reason = reasons.take(3).joinToString(" + ").replaceFirstChar { it.uppercase() }
                     )
                 )
-
-                startI += step
             }
         }
 
-        // Cross-video calibration: blend intrinsic window quality (74%) with relative prominence
-        // among valid active windows of this video (26%) so standout clips from quiet or steady
-        // streams aren't unfairly penalized while dead-air clips stay low.
         val maxPrelim = rawCandidates.maxOfOrNull { it.score } ?: 0
-        val calibratedCandidates = if (maxPrelim in 35..84) {
+        val calibratedCandidates = if (maxPrelim in 35..86) {
             val denom = maxPrelim.toFloat().coerceAtLeast(45f)
             rawCandidates.map { cand ->
-                val activeOk = !hasAudio || cand.indicators.activeAudioPct >= 45
+                val activeOk = !hasAudio || cand.indicators.activeAudioPct >= 42
                 if (!activeOk || cand.score < 28) {
                     cand
                 } else {
                     val intrinsic = cand.score / 100f
                     val relative = (cand.score / denom).coerceIn(0f, 1f)
-                    val blended = (0.74f * intrinsic + 0.26f * relative * 0.90f).coerceIn(0f, 0.99f)
+                    val blended = (0.70f * intrinsic + 0.30f * relative * 0.92f).coerceIn(0f, 0.99f)
                     cand.copy(score = max(cand.score, (blended * 100f).roundToInt().coerceIn(1, 99)))
                 }
             }
