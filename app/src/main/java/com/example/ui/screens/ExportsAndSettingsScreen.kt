@@ -62,6 +62,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
@@ -509,12 +514,19 @@ private fun ExportPreviewDialog(
     var totalDurSec by remember(export.id) { mutableFloatStateOf(export.durationSec.coerceAtLeast(1f)) }
     var previewError by remember(export.id) { mutableStateOf<String?>(null) }
 
+    val lifecycleOwner = LocalLifecycleOwner.current
     val player = remember(export.id) {
         val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(1500, 5000, 80, 150)
+            .setBufferDurationsMs(1500, 5000, 280, 450)
+            .build()
+        val audioAttributes = AudioAttributes.Builder()
+            .setUsage(C.USAGE_MEDIA)
+            .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
             .build()
         ExoPlayer.Builder(context)
             .setLoadControl(loadControl)
+            .setAudioAttributes(audioAttributes, true)
+            .setHandleAudioBecomingNoisy(true)
             .build()
     }
     val textureView = remember(export.id) {
@@ -524,13 +536,28 @@ private fun ExportPreviewDialog(
                     player.setVideoTextureView(this@apply)
                 }
                 override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {}
-                override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean = true
+                override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                    hasRenderedFirstFrame = false
+                    return true
+                }
                 override fun onSurfaceTextureUpdated(st: SurfaceTexture) {
                     if (!hasRenderedFirstFrame) {
                         hasRenderedFirstFrame = true
                     }
                 }
             }
+        }
+    }
+
+    DisposableEffect(lifecycleOwner, player) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
+                player.pause()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
         }
     }
 

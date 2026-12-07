@@ -64,10 +64,11 @@ object SignalAnalyzer {
         val rmsSec = FloatArray(numBins) { -60f }
         val peakSec = FloatArray(numBins) { -60f }
         val silenceIntervals = mutableListOf<SilenceInterval>()
+        var measuredAudioBins = 0
 
         if (hasAudio) {
             onProgress(6, "Analisando volume RMS, picos e silêncios do áudio...")
-            analyzeAudioTrack(
+            measuredAudioBins = analyzeAudioTrack(
                 context = context,
                 uri = uri,
                 durationSec = dur,
@@ -104,6 +105,16 @@ object SignalAnalyzer {
         coroutineContext.ensureActive()
         onProgress(90, "Calculando pontuação dos melhores momentos...")
 
+        val sortedRms = rmsSec.sorted()
+        val rmsLow = sortedRms[(sortedRms.size * 0.15f).toInt().coerceIn(0, sortedRms.lastIndex)]
+        val rmsHigh = sortedRms[(sortedRms.size * 0.92f).toInt().coerceIn(0, sortedRms.lastIndex)]
+        val peakMaxDb = peakSec.maxOrNull() ?: -60f
+        val effectiveHasAudio = hasAudio && measuredAudioBins > 0 && peakMaxDb > -56f && rmsHigh > -58f
+        if (!effectiveHasAudio) {
+            silenceIntervals.clear()
+        }
+        val rmsSpan = max(4.5f, rmsHigh - rmsLow)
+
         val silenceSec = FloatArray(numBins)
         for (s in silenceIntervals) {
             val b0 = floor(s.startSec).toInt().coerceIn(0, numBins - 1)
@@ -114,22 +125,17 @@ object SignalAnalyzer {
             }
         }
 
-        val sortedRms = rmsSec.sorted()
-        val rmsLow = sortedRms[(sortedRms.size * 0.15f).toInt().coerceIn(0, sortedRms.lastIndex)]
-        val rmsHigh = sortedRms[(sortedRms.size * 0.95f).toInt().coerceIn(0, sortedRms.lastIndex)]
-        val rmsSpan = max(6f, rmsHigh - rmsLow)
-
         val sortedMot = motionSec.sorted()
-        val motHigh = max(0.15f, sortedMot[(sortedMot.size * 0.95f).toInt().coerceIn(0, sortedMot.lastIndex)])
+        val motHigh = max(0.10f, sortedMot[(sortedMot.size * 0.90f).toInt().coerceIn(0, sortedMot.lastIndex)])
 
         val timeline = ArrayList<TimelinePoint>(numBins)
         for (b in 0 until numBins) {
-            val rmsN = if (hasAudio) ((rmsSec[b] - rmsLow) / rmsSpan).coerceIn(0f, 1f) else 0f
-            val peakN = if (hasAudio) ((peakSec[b] - rmsLow) / rmsSpan).coerceIn(0f, 1f) else 0f
+            val rmsN = if (effectiveHasAudio) ((rmsSec[b] - rmsLow) / rmsSpan).coerceIn(0f, 1f) else 0f
+            val peakN = if (effectiveHasAudio) ((peakSec[b] - rmsLow) / rmsSpan).coerceIn(0f, 1f) else 0f
             val motN = (motionSec[b] / motHigh).coerceIn(0f, 1f)
             val scN = (sceneBins[b] / 2f).coerceIn(0f, 1f)
             val silN = silenceSec[b].coerceIn(0f, 1f)
-            val act = if (hasAudio) {
+            val act = if (effectiveHasAudio) {
                 0.40f * rmsN + 0.25f * peakN + 0.20f * motN + 0.15f * (1f - silN)
             } else {
                 0.70f * motN + 0.30f * scN
@@ -159,7 +165,7 @@ object SignalAnalyzer {
             rmsLow = rmsLow,
             rmsSpan = rmsSpan,
             motHigh = motHigh,
-            hasAudio = hasAudio,
+            hasAudio = effectiveHasAudio,
             targetDur = targetDurationSec,
             maxClips = maxClips,
             exactDuration = exactDuration,
@@ -173,7 +179,7 @@ object SignalAnalyzer {
             totalSilenceSec = (silenceSec.sum() * 10f).roundToInt() / 10f,
             sceneChangesCount = sceneEvents.size,
             avgRmsDb = ((rmsSec.average().toFloat()) * 10f).roundToInt() / 10f,
-            peakMaxDb = ((peakSec.maxOrNull() ?: -60f) * 10f).roundToInt() / 10f
+            peakMaxDb = (peakMaxDb * 10f).roundToInt() / 10f
         )
 
         val autoClips = candidates.mapIndexed { idx, cand ->
@@ -217,7 +223,7 @@ object SignalAnalyzer {
         peakOut: FloatArray,
         silenceOut: MutableList<SilenceInterval>,
         onProgress: (Int) -> Unit
-    ) {
+    ): Int {
         val extractor = MediaExtractor()
         var codec: MediaCodec? = null
         val binSumSq = DoubleArray(numBins)
@@ -237,10 +243,10 @@ object SignalAnalyzer {
                     break
                 }
             }
-            if (audioIdx < 0 || audioFormat == null) return
+            if (audioIdx < 0 || audioFormat == null) return 0
 
             extractor.selectTrack(audioIdx)
-            val mime = audioFormat.getString(MediaFormat.KEY_MIME) ?: return
+            val mime = audioFormat.getString(MediaFormat.KEY_MIME) ?: return 0
             var sampleRate = if (audioFormat.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
                 audioFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
             } else 44100
@@ -334,8 +340,10 @@ object SignalAnalyzer {
                     }
                 }
             } else {
-                // For long videos (> 5 min), sample 50..90 evenly spaced 1.8s windows via seekTo
-                val windowCount = ceil((durationSec / 9f).toDouble()).toInt().coerceIn(50, 90)
+                // For long videos (> 5 min), sample evenly spaced 1.8s windows across full duration
+                val maxWindows = if (liteMode) 80 else 120
+                val minWindows = if (liteMode) 48 else 65
+                val windowCount = ceil((durationSec / 8f).toDouble()).toInt().coerceIn(minWindows, maxWindows)
                 val scanSpan = (durationSec - 1.8f).coerceAtLeast(1f)
                 val stepSec = scanSpan / windowCount
                 for (wIdx in 0 until windowCount) {
@@ -349,7 +357,7 @@ object SignalAnalyzer {
                     var idleIters = 0
                     var loopCount = 0
                     val windowEndSec = (wStartSec + 1.8f).coerceAtMost(durationSec)
-                    while (windowBuffers < 44 && idleIters < 40 && loopCount < 220) {
+                    while (windowBuffers < 95 && idleIters < 40 && loopCount < 320) {
                         coroutineContext.ensureActive()
                         loopCount++
                         val inIdx = codec.dequeueInputBuffer(3_000)
@@ -439,9 +447,10 @@ object SignalAnalyzer {
             }
         }
 
+        val effectiveSilenceDb = computeAdaptiveSilenceDb(rmsOut, silenceDb)
         var silStart: Float? = null
         for (b in 0 until numBins) {
-            if (rmsOut[b] < silenceDb) {
+            if (rmsOut[b] < effectiveSilenceDb) {
                 if (silStart == null) silStart = b.toFloat()
             } else {
                 if (silStart != null) {
@@ -456,6 +465,36 @@ object SignalAnalyzer {
         if (silStart != null && (numBins.toFloat() - silStart) >= minSilenceSec) {
             silenceOut.add(SilenceInterval(silStart, durationSec))
         }
+        return measuredIndices.size
+    }
+
+    /**
+     * Self-calibrates the silence threshold against each video's true RMS distribution so quieter
+     * microphones or OBS streams aren't falsely treated as dead silence when the user keeps a
+     * standard threshold (e.g. -30 dB).
+     */
+    fun computeAdaptiveSilenceDb(rmsSec: FloatArray, userSilenceDb: Int): Float {
+        if (rmsSec.isEmpty()) return userSilenceDb.toFloat()
+        val sorted = rmsSec.sorted()
+        val p15 = sorted[(sorted.size * 0.15f).toInt().coerceIn(0, sorted.lastIndex)]
+        val p90 = sorted[(sorted.size * 0.90f).toInt().coerceIn(0, sorted.lastIndex)]
+        val userDb = userSilenceDb.toFloat()
+        // If most of the video clearly exceeds the user threshold, honor it directly.
+        if (p90 >= userDb + 4.5f) {
+            val activeCount = rmsSec.count { it >= userDb }
+            if (activeCount >= (rmsSec.size * 0.18f).toInt()) {
+                return userDb
+            }
+        }
+        // Quieter recording: anchor threshold cleanly between noise floor (p15) and speech band (p90).
+        val dynamicRange = p90 - p15
+        if (dynamicRange < 2.5f) {
+            // Very flat track; classify as silence only if genuinely near digital floor.
+            return min(userDb, p90 - 4f).coerceIn(-58f, -12f)
+        }
+        val floorBased = p15 + dynamicRange * 0.28f
+        val speechCeiling = p90 - 8f
+        return min(userDb, max(floorBased, speechCeiling)).coerceIn(-58f, -12f)
     }
 
     private suspend fun analyzeVisualSignal(
@@ -473,9 +512,9 @@ object SignalAnalyzer {
         val h = if (liteMode) 27 else 36
         val frameSize = w * h
         val sampleCount = if (liteMode) {
-            ceil(durationSec * 0.6f).toInt().coerceIn(10, 24)
+            ceil(durationSec * 0.6f).toInt().coerceIn(10, 28)
         } else {
-            ceil(durationSec).toInt().coerceIn(14, 52)
+            ceil(durationSec).toInt().coerceIn(16, 64)
         }
         val stepSec = durationSec / sampleCount
 
@@ -656,7 +695,10 @@ object SignalAnalyzer {
                     }
                 }
                 val rmsStd = sqrt(rmsVarSum / span)
-                val dynamicsN = (rmsStd / 6.5f).coerceIn(0f, 1f)
+                val rmsStdScale = max(2.2f, rmsSpan * 0.42f)
+                val dynamicsN = (rmsStd / rmsStdScale).coerceIn(0f, 1f)
+                val sustainedN = if (activeRatio >= 0.72f) ((activeRatio - 0.5f) * 2f).coerceIn(0f, 1f) else 0f
+                val expressiveOrSustained = max(dynamicsN, sustainedN * 0.78f)
                 val climaxN = ((bestBurst3s - rmsLow) / rmsSpan).coerceIn(0f, 1f)
 
                 val ctx0 = max(0, startI - 12)
@@ -675,13 +717,13 @@ object SignalAnalyzer {
                 var rawScore = if (hasAudio) {
                     when (focusMode) {
                         AnalysisFocusMode.SPEECH -> {
-                            0.26f * activeRatio + 0.24f * hookN + 0.20f * rmsN + 0.16f * dynamicsN + 0.10f * peakN + 0.04f * motN
+                            0.26f * activeRatio + 0.24f * hookN + 0.20f * rmsN + 0.16f * expressiveOrSustained + 0.10f * peakN + 0.04f * motN
                         }
                         AnalysisFocusMode.ACTION -> {
-                            0.32f * motN + 0.20f * sceneN + 0.20f * peakN + 0.16f * hookN + 0.12f * dynamicsN
+                            0.32f * motN + 0.20f * sceneN + 0.20f * peakN + 0.16f * hookN + 0.12f * expressiveOrSustained
                         }
                         AnalysisFocusMode.BALANCED -> {
-                            0.22f * rmsN + 0.20f * peakN + 0.18f * activeRatio + 0.16f * hookN + 0.12f * dynamicsN + 0.08f * motN + 0.04f * sceneN
+                            0.22f * rmsN + 0.20f * peakN + 0.18f * activeRatio + 0.16f * hookN + 0.12f * expressiveOrSustained + 0.08f * motN + 0.04f * sceneN
                         }
                     }
                 } else {
@@ -691,8 +733,6 @@ object SignalAnalyzer {
                 // Penalize openings that start in silence or clips with mostly dead air
                 if (hasAudio && hookSilSum / hookLen > 0.65f) rawScore *= 0.80f
                 if (hasAudio && activeRatio < 0.40f) rawScore *= 0.62f
-
-                val score100 = (rawScore * 100f).roundToInt().coerceIn(1, 99)
 
                 var sT = startI.toFloat()
                 var eT = min(durationSec, endI.toFloat())
@@ -753,11 +793,12 @@ object SignalAnalyzer {
                 val clampedStart = sT.coerceIn(0f, max(0f, durationSec - 1f))
                 val clampedEnd = eT.coerceIn(min(durationSec, clampedStart + 1f), durationSec)
 
+                val prelimScore = (rawScore * 100f).roundToInt().coerceIn(1, 99)
                 rawCandidates.add(
                     CandidateClip(
                         startSec = (clampedStart * 100f).roundToInt() / 100f,
                         endSec = (clampedEnd * 100f).roundToInt() / 100f,
-                        score = score100,
+                        score = prelimScore,
                         indicators = ClipIndicators(
                             audioEnergy = (rmsN * 100).roundToInt(),
                             audioPeaks = (peakN * 100).roundToInt(),
@@ -774,11 +815,32 @@ object SignalAnalyzer {
             }
         }
 
-        rawCandidates.sortByDescending { it.score }
+        // Cross-video calibration: blend intrinsic window quality (74%) with relative prominence
+        // among valid active windows of this video (26%) so standout clips from quiet or steady
+        // streams aren't unfairly penalized while dead-air clips stay low.
+        val maxPrelim = rawCandidates.maxOfOrNull { it.score } ?: 0
+        val calibratedCandidates = if (maxPrelim in 35..84) {
+            val denom = maxPrelim.toFloat().coerceAtLeast(45f)
+            rawCandidates.map { cand ->
+                val activeOk = !hasAudio || cand.indicators.activeAudioPct >= 45
+                if (!activeOk || cand.score < 28) {
+                    cand
+                } else {
+                    val intrinsic = cand.score / 100f
+                    val relative = (cand.score / denom).coerceIn(0f, 1f)
+                    val blended = (0.74f * intrinsic + 0.26f * relative * 0.90f).coerceIn(0f, 0.99f)
+                    cand.copy(score = max(cand.score, (blended * 100f).roundToInt().coerceIn(1, 99)))
+                }
+            }
+        } else {
+            rawCandidates
+        }
+
+        val sortedCandidates = calibratedCandidates.sortedByDescending { it.score }
         val selected = mutableListOf<CandidateClip>()
         val minCenterGap = max(6f, targetDur * 0.45f)
 
-        for (cand in rawCandidates) {
+        for (cand in sortedCandidates) {
             if (selected.size >= maxClips) break
             val cMid = (cand.startSec + cand.endSec) / 2f
             val cLen = max(1f, cand.endSec - cand.startSec)

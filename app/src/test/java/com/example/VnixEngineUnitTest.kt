@@ -417,4 +417,93 @@ class VnixEngineUnitTest {
         assertTrue("Expected top clip around 43..47s hook, got ${top.startSec}", top.startSec in 42f..48f)
         assertEquals(20.0f, top.endSec - top.startSec, 0.1f)
     }
+
+    @Test
+    fun adaptiveSilenceDbAndQuietStreamScoring_producesConsistentStandoutScores() {
+        val dur = 75f
+        val n = 75
+        // Quiet mic / low-gain stream: noise floor ~ -52 dB, speech ~ -33..-26 dB, user threshold at -30 dB
+        val rms = FloatArray(n) { -52f }
+        val peak = FloatArray(n) { -46f }
+        val motion = FloatArray(n) { 0.12f }
+        val scenes = FloatArray(n) { 0f }
+
+        for (i in 15..46) {
+            rms[i] = if (i % 4 == 0) -27f else -33f
+            peak[i] = if (i % 4 == 0) -16f else -22f
+            motion[i] = 0.65f
+        }
+        scenes[16] = 1f
+
+        val adaptiveDb = SignalAnalyzer.computeAdaptiveSilenceDb(rms, userSilenceDb = -30)
+        assertTrue("Adaptive silence threshold ($adaptiveDb) should sit below quiet speech (-33 dB)", adaptiveDb < -33.5f)
+
+        val silence = FloatArray(n) { b -> if (rms[b] < adaptiveDb) 1f else 0f }
+        val sortedRms = rms.sorted()
+        val rmsLow = sortedRms[(sortedRms.size * 0.15f).toInt()]
+        val rmsHigh = sortedRms[(sortedRms.size * 0.92f).toInt()]
+        val rmsSpan = maxOf(4.5f, rmsHigh - rmsLow)
+
+        val clips = SignalAnalyzer.scoreCandidateWindows(
+            durationSec = dur,
+            rmsSec = rms,
+            peakSec = peak,
+            silenceSec = silence,
+            sceneBins = scenes,
+            motionSec = motion,
+            silenceIntervals = listOf(SilenceInterval(0f, 15f), SilenceInterval(47f, 75f)),
+            sceneEvents = listOf(SceneEvent(16f, 0.7f)),
+            rmsLow = rmsLow,
+            rmsSpan = rmsSpan,
+            motHigh = 0.65f,
+            hasAudio = true,
+            targetDur = 30,
+            maxClips = 3,
+            exactDuration = true
+        )
+
+        assertTrue(clips.isNotEmpty())
+        val top = clips.maxBy { it.score }
+        assertTrue("Quiet standout clip should score >= 65/100 after self-calibration, got ${top.score}", top.score >= 65)
+        assertTrue(top.indicators.activeAudioPct >= 80)
+    }
+
+    @Test
+    fun deadAudioFallback_usesVisualMotionAndScenes() {
+        val dur = 50f
+        val n = 50
+        val rms = FloatArray(n) { -60f }
+        val peak = FloatArray(n) { -60f }
+        val silence = FloatArray(n) { 0f }
+        val motion = FloatArray(n) { 0.05f }
+        val scenes = FloatArray(n) { 0f }
+
+        for (i in 15..34) {
+            motion[i] = 0.85f
+        }
+        scenes[17] = 2f
+
+        val clips = SignalAnalyzer.scoreCandidateWindows(
+            durationSec = dur,
+            rmsSec = rms,
+            peakSec = peak,
+            silenceSec = silence,
+            sceneBins = scenes,
+            motionSec = motion,
+            silenceIntervals = emptyList(),
+            sceneEvents = listOf(SceneEvent(17f, 0.9f)),
+            rmsLow = -60f,
+            rmsSpan = 4.5f,
+            motHigh = 0.85f,
+            hasAudio = false,
+            targetDur = 20,
+            maxClips = 3,
+            exactDuration = true
+        )
+
+        assertTrue(clips.isNotEmpty())
+        val top = clips.maxBy { it.score }
+        assertTrue("Expected visual-only standout clip >= 60/100, got ${top.score}", top.score >= 60)
+        assertTrue(top.startSec in 12f..20f)
+    }
 }

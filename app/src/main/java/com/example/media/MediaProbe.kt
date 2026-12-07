@@ -294,10 +294,13 @@ object MediaProbe {
         }
 
         if (width <= 0 || height <= 0 || durationSec <= 0.1f) {
+            if (durableUri != uri && durableUri.scheme == "file") {
+                durableUri.path?.let { runCatching { File(it).delete() } }
+            }
             throw IllegalArgumentException("Arquivo selecionado não contém uma faixa de vídeo válida.")
         }
 
-        // Read exact FPS from MediaExtractor if available
+        // Read exact FPS and verify audio track presence via MediaExtractor if retriever missed it
         val extractor = MediaExtractor()
         try {
             extractor.setDataSource(context, durableUri, null)
@@ -307,11 +310,12 @@ object MediaProbe {
                 if (mime.startsWith("video/") && fmt.containsKey(MediaFormat.KEY_FRAME_RATE)) {
                     val trackFps = fmt.getInteger(MediaFormat.KEY_FRAME_RATE).toFloat()
                     if (trackFps in 1f..120f) fps = trackFps
-                    break
+                } else if (mime.startsWith("audio/")) {
+                    hasAudio = true
                 }
             }
         } catch (_: Exception) {
-            // Keep retriever fallback fps
+            // Keep retriever fallback values
         } finally {
             runCatching { extractor.release() }
         }

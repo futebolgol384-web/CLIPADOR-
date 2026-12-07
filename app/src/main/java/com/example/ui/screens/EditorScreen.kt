@@ -106,11 +106,18 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.SeekParameters
 import com.example.engine.CaptionAiResult
 import com.example.engine.ClipTranscriptionResult
 import com.example.engine.MotionTracker
@@ -142,7 +149,7 @@ import kotlinx.serialization.json.Json
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class, UnstableApi::class)
 @Composable
 fun EditorScreen(
     uiState: VnixUiState,
@@ -283,16 +290,46 @@ fun EditorScreen(
     var reloadNonce by remember { mutableIntStateOf(0) }
     var lastPreparedUri by remember { mutableStateOf<String?>(null) }
     var playWarmupUntilMs by remember { mutableLongStateOf(0L) }
+    var lastSeekAtMs by remember { mutableLongStateOf(0L) }
     var segmentSeekLockUntilMs by remember { mutableLongStateOf(0L) }
+    var pendingSyncedPlay by remember { mutableStateOf(false) }
+    var seekRevision by remember { mutableIntStateOf(0) }
 
+    val lifecycleOwner = LocalLifecycleOwner.current
     val isLiteMode = uiState.settings.liteMode
     val exoPlayer = remember(context) {
         val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(1500, 5000, 80, 150)
+            .setBufferDurationsMs(1500, 6000, 300, 500)
+            .build()
+        val audioAttributes = AudioAttributes.Builder()
+            .setUsage(C.USAGE_MEDIA)
+            .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
             .build()
         ExoPlayer.Builder(context)
             .setLoadControl(loadControl)
+            .setAudioAttributes(audioAttributes, true)
+            .setHandleAudioBecomingNoisy(true)
             .build()
+    }
+    val startPlayAtMs: (Long?) -> Unit = { seekTargetMs ->
+        val nowMs = SystemClock.elapsedRealtime()
+        exoPlayer.setSeekParameters(SeekParameters.DEFAULT)
+        playWarmupUntilMs = nowMs + 550L
+        if (seekTargetMs != null) {
+            exoPlayer.pause()
+            pendingSyncedPlay = true
+            lastSeekAtMs = nowMs
+            segmentSeekLockUntilMs = nowMs + 450L
+            exoPlayer.seekTo(seekTargetMs)
+            seekRevision++
+        } else if (exoPlayer.playbackState == Player.STATE_BUFFERING || !hasRenderedFirstFrame) {
+            exoPlayer.pause()
+            pendingSyncedPlay = true
+            seekRevision++
+        } else {
+            pendingSyncedPlay = false
+            exoPlayer.play()
+        }
     }
     val previewBufferBitmap = remember(isLiteMode) {
         val w = if (isLiteMode) 240 else 320
@@ -315,7 +352,11 @@ fun EditorScreen(
                 override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) {
                     pendingCaptureCount = 2
                 }
-                override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean = true
+                override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
+                    hasRenderedFirstFrame = false
+                    pendingCaptureCount = 2
+                    return true
+                }
                 override fun onSurfaceTextureUpdated(surface: SurfaceTexture) {
                     if (!hasRenderedFirstFrame) {
                         hasRenderedFirstFrame = true
@@ -328,6 +369,20 @@ fun EditorScreen(
     DisposableEffect(previewBufferBitmap) {
         onDispose {
             previewBufferBitmap.recycle()
+        }
+    }
+
+    DisposableEffect(lifecycleOwner, exoPlayer) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
+                pendingSyncedPlay = false
+                segmentPlayActive = false
+                exoPlayer.pause()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
         }
     }
 
@@ -344,7 +399,7 @@ fun EditorScreen(
             override fun onIsPlayingChanged(playing: Boolean) {
                 isPlaying = playing
                 if (playing) {
-                    playWarmupUntilMs = SystemClock.elapsedRealtime() + 260L
+                    playWarmupUntilMs = SystemClock.elapsedRealtime() + 550L
                 } else if (hasRenderedFirstFrame) {
                     pendingCaptureCount = 2
                 }
@@ -355,7 +410,7 @@ fun EditorScreen(
                 if (playbackState == Player.STATE_READY) {
                     playerError = null
                     pendingCaptureCount = 2
-                    if (!exoPlayer.isPlaying) {
+                    if (!exoPlayer.isPlaying && !pendingSyncedPlay) {
                         textureView.post { captureNow() }
                     }
                 }
@@ -365,12 +420,16 @@ fun EditorScreen(
                 hasRenderedFirstFrame = true
                 playerError = null
                 pendingCaptureCount = 2
-                textureView.post { captureNow() }
+                if (!exoPlayer.isPlaying && !pendingSyncedPlay) {
+                    textureView.post { captureNow() }
+                }
             }
 
             override fun onPlayerError(error: PlaybackException) {
                 isBuffering = false
                 isPlaying = false
+                pendingSyncedPlay = false
+                segmentPlayActive = false
                 playerError = "Não foi possível abrir este vídeo (${error.errorCodeName}). Toque em Recarregar ou reimporte o vídeo."
             }
         }
@@ -383,7 +442,32 @@ fun EditorScreen(
         }
     }
 
+    LaunchedEffect(pendingSyncedPlay, seekRevision) {
+        if (pendingSyncedPlay) {
+            val deadlineMs = SystemClock.elapsedRealtime() + 1800L
+            delay(35L)
+            while (pendingSyncedPlay && SystemClock.elapsedRealtime() < deadlineMs) {
+                val ready = exoPlayer.playbackState == Player.STATE_READY &&
+                    !exoPlayer.isLoading &&
+                    hasRenderedFirstFrame
+                if (ready) break
+                delay(25L)
+            }
+            if (pendingSyncedPlay && playerError == null) {
+                val nowMs = SystemClock.elapsedRealtime()
+                playWarmupUntilMs = nowMs + 550L
+                segmentSeekLockUntilMs = maxOf(segmentSeekLockUntilMs, nowMs + 350L)
+                pendingSyncedPlay = false
+                exoPlayer.play()
+            } else {
+                pendingSyncedPlay = false
+            }
+        }
+    }
+
     LaunchedEffect(activeVideo?.uriString, reloadNonce) {
+        pendingSyncedPlay = false
+        segmentPlayActive = false
         if (activeVideo != null) {
             playerError = null
             hasRenderedFirstFrame = false
@@ -399,8 +483,10 @@ fun EditorScreen(
                 playerError = "O acesso a este vídeo expirou ao reiniciar o app. Reimporte o vídeo na aba Importar."
             } else {
                 exoPlayer.setVideoTextureView(textureView)
+                exoPlayer.setSeekParameters(SeekParameters.DEFAULT)
                 exoPlayer.setMediaItem(MediaProbe.buildMediaItem(uri))
                 exoPlayer.prepare()
+                lastSeekAtMs = SystemClock.elapsedRealtime()
                 exoPlayer.seekTo((startSec * 1000f).toLong())
                 lastPreparedUri = activeVideo.uriString
                 currentTimeSec = startSec
@@ -416,11 +502,16 @@ fun EditorScreen(
     }
 
     LaunchedEffect(activeClip?.id) {
+        pendingSyncedPlay = false
+        segmentPlayActive = false
         if (activeClip != null && playerError == null && activeVideo != null) {
             // Only seek here if the video was already prepared; avoid double seek on video switch
             if (lastPreparedUri == activeVideo.uriString && exoPlayer.playbackState != Player.STATE_IDLE) {
                 val targetMs = (activeClip.startSec * 1000f).toLong()
                 if (kotlin.math.abs(exoPlayer.currentPosition - targetMs) > 150L) {
+                    exoPlayer.pause()
+                    exoPlayer.setSeekParameters(SeekParameters.DEFAULT)
+                    lastSeekAtMs = SystemClock.elapsedRealtime()
                     exoPlayer.seekTo(targetMs)
                     pendingCaptureCount = 2
                 }
@@ -432,7 +523,7 @@ fun EditorScreen(
             ) {
                 // Defer background MediaMetadataRetriever tracking so it doesn't contend with ExoPlayer startup
                 delay(900L)
-                if (!isPlaying && uiState.activeTrack.isEmpty()) {
+                if (!isPlaying && !pendingSyncedPlay && uiState.activeTrack.isEmpty()) {
                     onRecalculateTrack(activeVideo.id, activeClip.startSec, activeClip.endSec)
                 }
             }
@@ -444,19 +535,18 @@ fun EditorScreen(
         var lastPosMs = -1L
         var lastCaptureMs = 0L
         val safeDurSec = activeVideo?.durationSec?.coerceAtLeast(0.5f) ?: 1f
-        val captureMinIntervalMs = if (isLiteMode) 170L else 110L
+        val captureMinIntervalMs = if (isLiteMode) 220L else 140L
         while (true) {
             if (activeVideo != null && playerError == null) {
                 val nowMs = SystemClock.elapsedRealtime()
                 val posMs = exoPlayer.currentPosition.coerceAtLeast(0L)
                 val posSec = (posMs / 1000f).coerceIn(0f, safeDurSec)
-                if (kotlin.math.abs(currentTimeSec - posSec) > 0.02f) {
+                if (!pendingSyncedPlay && kotlin.math.abs(currentTimeSec - posSec) > 0.02f) {
                     currentTimeSec = posSec
                 }
-                if (segmentPlayActive && nowMs >= segmentSeekLockUntilMs && posSec >= endSec) {
+                if (segmentPlayActive && !pendingSyncedPlay && nowMs >= segmentSeekLockUntilMs && posSec >= endSec) {
                     if (loopSegment) {
-                        segmentSeekLockUntilMs = nowMs + 350L
-                        exoPlayer.seekTo((startSec * 1000f).toLong())
+                        startPlayAtMs((startSec * 1000f).toLong())
                     } else {
                         exoPlayer.pause()
                         segmentPlayActive = false
@@ -468,12 +558,12 @@ fun EditorScreen(
                         pendingCaptureCount = maxOf(pendingCaptureCount, 2)
                     }
                 }
-                val isReadyOrFrame = hasRenderedFirstFrame || exoPlayer.playbackState == Player.STATE_READY
-                val pastWarmup = !isPlaying || nowMs >= playWarmupUntilMs
+                val isReadyOrFrame = hasRenderedFirstFrame && exoPlayer.playbackState == Player.STATE_READY
+                val pastWarmup = nowMs >= lastSeekAtMs + 180L && (!isPlaying || nowMs >= playWarmupUntilMs)
                 val captureDue = if (isPlaying) {
                     pastWarmup && (nowMs - lastCaptureMs >= captureMinIntervalMs)
                 } else {
-                    pendingCaptureCount > 0
+                    !pendingSyncedPlay && nowMs >= lastSeekAtMs + 120L && pendingCaptureCount > 0
                 }
                 if (isReadyOrFrame && captureDue && textureView.isAvailable && textureView.width > 0 && textureView.height > 0 && !previewBufferBitmap.isRecycled) {
                     runCatching {
@@ -581,9 +671,15 @@ fun EditorScreen(
                             onSelectClip(null)
                             if (activeVideo != null) {
                                 clipTitle = "Clipe Manual"
-                                startSec = currentTimeSec
-                                endSec = (currentTimeSec + uiState.settings.targetClipDuration.toFloat())
+                                val targetLen = uiState.settings.targetClipDuration.toFloat()
                                     .coerceAtMost(activeVideo.durationSec)
+                                val safeStart = if (activeVideo.durationSec - currentTimeSec < 2f) {
+                                    (activeVideo.durationSec - targetLen).coerceAtLeast(0f)
+                                } else {
+                                    currentTimeSec.coerceIn(0f, (activeVideo.durationSec - 1f).coerceAtLeast(0f))
+                                }
+                                startSec = safeStart
+                                endSec = (safeStart + targetLen).coerceAtMost(activeVideo.durationSec)
                                 customDurInput = ((endSec - startSec).roundToInt().coerceAtLeast(1)).toString()
                             }
                         },
@@ -818,8 +914,11 @@ fun EditorScreen(
                                 currentTimeProvider = { currentTimeSec },
                                 durationSec = safeDurationSec,
                                 onSeek = { v ->
+                                    pendingSyncedPlay = false
                                     segmentPlayActive = false
                                     currentTimeSec = v
+                                    exoPlayer.setSeekParameters(SeekParameters.CLOSEST_SYNC)
+                                    lastSeekAtMs = SystemClock.elapsedRealtime()
                                     exoPlayer.seekTo((v * 1000f).toLong())
                                 }
                             )
@@ -851,15 +950,21 @@ fun EditorScreen(
                             ) {
                                 val frameStep = 1f / activeVideo.fps.coerceIn(15f, 60f)
                                 IconButton(onClick = {
+                                    pendingSyncedPlay = false
                                     exoPlayer.pause()
+                                    exoPlayer.setSeekParameters(SeekParameters.DEFAULT)
                                     val t = (currentTimeSec - frameStep).coerceAtLeast(0f)
+                                    lastSeekAtMs = SystemClock.elapsedRealtime()
                                     exoPlayer.seekTo((t * 1000f).toLong())
                                     currentTimeSec = t
                                 }) {
                                     Icon(Icons.Filled.SkipPrevious, contentDescription = "-1 Quadro")
                                 }
                                 IconButton(onClick = {
+                                    pendingSyncedPlay = false
+                                    exoPlayer.setSeekParameters(SeekParameters.DEFAULT)
                                     val t = (currentTimeSec - 1f).coerceAtLeast(0f)
+                                    lastSeekAtMs = SystemClock.elapsedRealtime()
                                     exoPlayer.seekTo((t * 1000f).toLong())
                                     currentTimeSec = t
                                 }) {
@@ -868,14 +973,17 @@ fun EditorScreen(
                                 Button(
                                     onClick = {
                                         segmentPlayActive = false
-                                        if (isPlaying) {
+                                        if (isPlaying || pendingSyncedPlay) {
+                                            pendingSyncedPlay = false
                                             exoPlayer.pause()
                                         } else {
-                                            playWarmupUntilMs = SystemClock.elapsedRealtime() + 260L
-                                            if (exoPlayer.playbackState == Player.STATE_ENDED) {
-                                                exoPlayer.seekTo((startSec * 1000f).toLong())
+                                            val targetSeek = if (exoPlayer.playbackState == Player.STATE_ENDED) {
+                                                currentTimeSec = startSec
+                                                (startSec * 1000f).toLong()
+                                            } else {
+                                                null
                                             }
-                                            exoPlayer.play()
+                                            startPlayAtMs(targetSeek)
                                         }
                                     },
                                     modifier = Modifier.testTag("editor_play_pause_button")
@@ -886,15 +994,21 @@ fun EditorScreen(
                                     )
                                 }
                                 IconButton(onClick = {
+                                    pendingSyncedPlay = false
+                                    exoPlayer.setSeekParameters(SeekParameters.DEFAULT)
                                     val t = (currentTimeSec + 1f).coerceAtMost(activeVideo.durationSec)
+                                    lastSeekAtMs = SystemClock.elapsedRealtime()
                                     exoPlayer.seekTo((t * 1000f).toLong())
                                     currentTimeSec = t
                                 }) {
                                     Icon(Icons.Filled.FastForward, contentDescription = "+1 segundo")
                                 }
                                 IconButton(onClick = {
+                                    pendingSyncedPlay = false
                                     exoPlayer.pause()
+                                    exoPlayer.setSeekParameters(SeekParameters.DEFAULT)
                                     val t = (currentTimeSec + frameStep).coerceAtMost(activeVideo.durationSec)
+                                    lastSeekAtMs = SystemClock.elapsedRealtime()
                                     exoPlayer.seekTo((t * 1000f).toLong())
                                     currentTimeSec = t
                                 }) {
@@ -936,15 +1050,15 @@ fun EditorScreen(
                                 }
                                 OutlinedButton(
                                     onClick = {
-                                        val nowMs = SystemClock.elapsedRealtime()
-                                        playWarmupUntilMs = nowMs + 260L
-                                        segmentSeekLockUntilMs = nowMs + 350L
-                                        if (kotlin.math.abs(currentTimeSec - startSec) >= 0.2f || exoPlayer.playbackState == Player.STATE_ENDED) {
-                                            exoPlayer.seekTo((startSec * 1000f).toLong())
-                                            currentTimeSec = startSec
-                                        }
+                                        val needSeek = kotlin.math.abs(currentTimeSec - startSec) >= 0.2f ||
+                                            exoPlayer.playbackState == Player.STATE_ENDED
                                         segmentPlayActive = true
-                                        exoPlayer.play()
+                                        if (needSeek) {
+                                            currentTimeSec = startSec
+                                            startPlayAtMs((startSec * 1000f).toLong())
+                                        } else {
+                                            startPlayAtMs(null)
+                                        }
                                     }
                                 ) {
                                     Text("Reproduzir Trecho")
@@ -1528,7 +1642,10 @@ fun EditorScreen(
                                     }
                                 },
                                 onSeekToRelSec = { relSec ->
+                                    pendingSyncedPlay = false
+                                    exoPlayer.setSeekParameters(SeekParameters.DEFAULT)
                                     val target = (startSec + relSec).coerceIn(0f, activeVideo.durationSec)
+                                    lastSeekAtMs = SystemClock.elapsedRealtime()
                                     exoPlayer.seekTo((target * 1000f).toLong())
                                     currentTimeSec = target
                                 }

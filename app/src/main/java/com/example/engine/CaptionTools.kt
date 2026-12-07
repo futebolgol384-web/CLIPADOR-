@@ -369,13 +369,27 @@ object CaptionTools {
             runCatching { extractor.release() }
         }
 
-        val activeBins = BooleanArray(numBins) { b ->
-            if (binCounts[b] == 0L) false
+        val binDbs = FloatArray(numBins) { b ->
+            if (binCounts[b] == 0L) -60f
             else {
                 val rms = sqrt(binSumSq[b] / binCounts[b]).toFloat().coerceAtLeast(1e-6f)
-                val db = 20f * log10(rms)
-                db >= silenceDb
+                (20f * log10(rms)).coerceIn(-60f, 0f)
             }
+        }
+        val measuredDbs = FloatArray(binCounts.count { it > 0L }.coerceAtLeast(1))
+        var mIdx = 0
+        for (b in 0 until numBins) {
+            if (binCounts[b] > 0L) {
+                measuredDbs[mIdx++] = binDbs[b]
+            }
+        }
+        val effectiveSilenceDb = if (mIdx > 0) {
+            SignalAnalyzer.computeAdaptiveSilenceDb(measuredDbs, silenceDb)
+        } else {
+            silenceDb.toFloat()
+        }
+        val activeBins = BooleanArray(numBins) { b ->
+            binCounts[b] > 0L && binDbs[b] >= effectiveSilenceDb
         }
 
         val windows = mutableListOf<Pair<Float, Float>>()

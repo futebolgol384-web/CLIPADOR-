@@ -282,10 +282,12 @@ class VnixViewModel(application: Application) : AndroidViewModel(application) {
             val currentSettings = settingsRepository.getSettings()
             val clampedTarget = targetDurationSec.coerceIn(5, 180)
             val clampedSilence = silenceDb.coerceIn(-55, -12)
+            val clampedMaxClips = maxClips.coerceIn(1, 20)
             val settings = currentSettings.copy(
                 silenceDb = clampedSilence,
                 targetClipDuration = clampedTarget,
                 exactClipDuration = exactDuration,
+                maxAutoClips = clampedMaxClips,
                 analysisFocus = focusMode
             )
             settingsRepository.updateSettings(settings)
@@ -298,7 +300,7 @@ class VnixViewModel(application: Application) : AndroidViewModel(application) {
                 settings = settings,
                 silenceDb = clampedSilence,
                 targetDurationSec = clampedTarget,
-                maxClips = maxClips.coerceIn(1, 20),
+                maxClips = clampedMaxClips,
                 exactDuration = exactDuration,
                 focusMode = focusMode,
                 onProgress = { pct, msg -> updateJob(jobId, progress = pct, message = msg) }
@@ -328,6 +330,7 @@ class VnixViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         val liteMode = uiState.value.settings.liteMode
+        val targetClipId = activeClipIdFlow.value
         viewModelScope.launch {
             isTrackingFlow.value = true
             try {
@@ -338,8 +341,10 @@ class VnixViewModel(application: Application) : AndroidViewModel(application) {
                     endSec = endSec.coerceIn(startSec + 0.5f, video.durationSec),
                     liteMode = liteMode
                 )
-                activeTrackFlow.value = track
-                val curClip = uiState.value.activeClip
+                if (activeClipIdFlow.value == targetClipId) {
+                    activeTrackFlow.value = track
+                }
+                val curClip = targetClipId?.let { repository.getClip(it) }
                 if (curClip != null && curClip.videoId == videoId) {
                     repository.saveClip(curClip.copy(keyframesJson = repository.encodeKeyframes(track)))
                 }
