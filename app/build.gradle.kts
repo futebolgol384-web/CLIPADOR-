@@ -17,10 +17,13 @@ android {
     applicationId = "com.aistudio.vnixclipador.kxmpqz"
     minSdk = 24
     targetSdk = 36
-    versionCode = 1
-    versionName = "1.0"
+    versionCode = 2
+    versionName = "1.1.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+    // Só idiomas usados → APK menor
+    resConfigs("pt", "en")
   }
 
   // Do not remove or modify these signingConfigs. They are necessary for building, installing,
@@ -43,8 +46,9 @@ android {
 
   buildTypes {
     release {
-      isCrunchPngs = false
-      isMinifyEnabled = false
+      isCrunchPngs = true
+      isMinifyEnabled = true
+      isShrinkResources = true
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
       // Do not remove or modify this signingConfig assignment. It is necessary for Android apps in
       // AI Studio.
@@ -56,6 +60,17 @@ android {
       signingConfig = signingConfigs.getByName("debugConfig")
     }
   }
+
+  // APKs menores por arquitetura (recomendado)
+  splits {
+    abi {
+      isEnable = true
+      reset()
+      include("armeabi-v7a", "arm64-v8a")
+      isUniversalApk = true  // também gera um APK universal
+    }
+  }
+
   compileOptions {
     sourceCompatibility = JavaVersion.VERSION_11
     targetCompatibility = JavaVersion.VERSION_11
