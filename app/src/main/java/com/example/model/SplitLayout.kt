@@ -150,6 +150,127 @@ object SplitLayoutHelper {
         return coverCropRect(raw, srcW, srcH, stripAspect)
     }
 
+    fun maxProportionalBoxSize(
+        isFace: Boolean,
+        faceRatio: Float,
+        srcW: Int,
+        srcH: Int,
+        outputAspect: Float = 9f / 16f
+    ): Pair<Float, Float> {
+        val ratio = faceRatio.coerceIn(0.25f, 0.55f)
+        val srcAspect = srcW.coerceAtLeast(1).toFloat() / srcH.coerceAtLeast(1).toFloat()
+        val stripShare = if (isFace) ratio else (1f - ratio)
+        val stripAspect = outputAspect / stripShare.coerceAtLeast(0.05f)
+        val hAtFullW = srcAspect / stripAspect
+        return if (hAtFullW <= 1.0f) {
+            1.0f to hAtFullW.coerceIn(0.04f, 1.0f)
+        } else {
+            (stripAspect / srcAspect).coerceIn(0.04f, 1.0f) to 1.0f
+        }
+    }
+
+    fun proportionalScaleOf(
+        layout: SplitLayout,
+        isFace: Boolean,
+        srcW: Int,
+        srcH: Int,
+        outputAspect: Float = 9f / 16f
+    ): Float {
+        val clamped = clampLayout(layout)
+        val eff = if (isFace) {
+            effectiveFaceSampleRect(clamped, srcW, srcH, outputAspect)
+        } else {
+            effectiveGameSampleRect(clamped, srcW, srcH, outputAspect)
+        }
+        val (maxW, maxH) = maxProportionalBoxSize(isFace, clamped.faceRatio, srcW, srcH, outputAspect)
+        val byW = eff.width / maxW.coerceAtLeast(0.04f)
+        val byH = eff.height / maxH.coerceAtLeast(0.04f)
+        return ((byW + byH) * 0.5f).coerceIn(0.08f, 1.0f)
+    }
+
+    fun withProportionalBoxScale(
+        layout: SplitLayout,
+        isFace: Boolean,
+        scale: Float,
+        srcW: Int,
+        srcH: Int,
+        outputAspect: Float = 9f / 16f
+    ): SplitLayout {
+        val clamped = clampLayout(layout)
+        val clampedScale = scale.coerceIn(0.08f, 1.0f)
+        val (maxW, maxH) = maxProportionalBoxSize(isFace, clamped.faceRatio, srcW, srcH, outputAspect)
+        val newW = (maxW * clampedScale).coerceIn(0.04f, 1.0f)
+        val newH = (maxH * clampedScale).coerceIn(0.04f, 1.0f)
+        val eff = if (isFace) {
+            effectiveFaceSampleRect(clamped, srcW, srcH, outputAspect)
+        } else {
+            effectiveGameSampleRect(clamped, srcW, srcH, outputAspect)
+        }
+        return clampLayout(
+            if (isFace) {
+                clamped.copy(faceCx = eff.centerX, faceCy = eff.centerY, faceW = newW, faceH = newH)
+            } else {
+                clamped.copy(gameCx = eff.centerX, gameCy = eff.centerY, gameW = newW, gameH = newH)
+            }
+        )
+    }
+
+    fun withFaceRatioPreservingAspect(
+        layout: SplitLayout,
+        newFaceRatio: Float,
+        srcW: Int,
+        srcH: Int,
+        outputAspect: Float = 9f / 16f
+    ): SplitLayout {
+        val clamped = clampLayout(layout)
+        val ratio = newFaceRatio.coerceIn(0.25f, 0.55f)
+        if (clamped.fitMode == FIT_STRETCH) {
+            return clampLayout(clamped.copy(faceRatio = ratio))
+        }
+        val faceScale = proportionalScaleOf(clamped, isFace = true, srcW = srcW, srcH = srcH, outputAspect = outputAspect)
+        val gameScale = proportionalScaleOf(clamped, isFace = false, srcW = srcW, srcH = srcH, outputAspect = outputAspect)
+        val faceEff = effectiveFaceSampleRect(clamped, srcW, srcH, outputAspect)
+        val gameEff = effectiveGameSampleRect(clamped, srcW, srcH, outputAspect)
+        val (fMaxW, fMaxH) = maxProportionalBoxSize(true, ratio, srcW, srcH, outputAspect)
+        val (gMaxW, gMaxH) = maxProportionalBoxSize(false, ratio, srcW, srcH, outputAspect)
+        return clampLayout(
+            clamped.copy(
+                faceRatio = ratio,
+                faceCx = faceEff.centerX,
+                faceCy = faceEff.centerY,
+                faceW = (fMaxW * faceScale).coerceIn(0.04f, 1.0f),
+                faceH = (fMaxH * faceScale).coerceIn(0.04f, 1.0f),
+                gameCx = gameEff.centerX,
+                gameCy = gameEff.centerY,
+                gameW = (gMaxW * gameScale).coerceIn(0.04f, 1.0f),
+                gameH = (gMaxH * gameScale).coerceIn(0.04f, 1.0f)
+            )
+        )
+    }
+
+    fun syncCoverBoxes(
+        layout: SplitLayout,
+        srcW: Int,
+        srcH: Int,
+        outputAspect: Float = 9f / 16f
+    ): SplitLayout {
+        val coverLayout = clampLayout(layout.copy(fitMode = FIT_COVER))
+        val fEff = effectiveFaceSampleRect(coverLayout, srcW, srcH, outputAspect)
+        val gEff = effectiveGameSampleRect(coverLayout, srcW, srcH, outputAspect)
+        return clampLayout(
+            coverLayout.copy(
+                faceCx = fEff.centerX,
+                faceCy = fEff.centerY,
+                faceW = fEff.width,
+                faceH = fEff.height,
+                gameCx = gEff.centerX,
+                gameCy = gEff.centerY,
+                gameW = gEff.width,
+                gameH = gEff.height
+            )
+        )
+    }
+
     private fun coverCropRect(
         box: NormalizedCropRect,
         srcW: Int,

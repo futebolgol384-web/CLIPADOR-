@@ -164,9 +164,24 @@ object MediaProbe {
             val path = uri.path ?: return false
             return File(path).let { it.exists() && it.canRead() && it.length() > 0L }
         }
-        return runCatching {
-            context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { afd ->
+        val resolver = context.contentResolver
+        val afdOk = runCatching {
+            resolver.openAssetFileDescriptor(uri, "r")?.use { afd ->
                 afd.length != 0L
+            } ?: false
+        }.getOrDefault(false)
+        if (afdOk) return true
+
+        val pfdOk = runCatching {
+            resolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                pfd.statSize != 0L
+            } ?: false
+        }.getOrDefault(false)
+        if (pfdOk) return true
+
+        return runCatching {
+            resolver.openInputStream(uri)?.use { input ->
+                input.read() >= 0
             } ?: false
         }.getOrDefault(false)
     }
@@ -185,7 +200,7 @@ object MediaProbe {
         return runCatching {
             context.contentResolver.openInputStream(uri)?.use { input ->
                 FileOutputStream(target).use { output ->
-                    val buffer = ByteArray(128 * 1024)
+                    val buffer = ByteArray(256 * 1024)
                     while (true) {
                         val read = input.read(buffer)
                         if (read <= 0) break
@@ -247,8 +262,8 @@ object MediaProbe {
             }
         }
 
-        // Persist permission if possible; if Android revokes temporary grants on restart (e.g. Share or Picker),
-        // copy into internal studio storage so clips never go black after restarting the app.
+        // Persist permission for SAF documents, and always mirror Photo Picker / Share content URIs
+        // into app-owned storage so Android never revokes video access across restarts.
         if (uri.scheme == "content") {
             runCatching {
                 resolver.takePersistableUriPermission(
@@ -257,7 +272,12 @@ object MediaProbe {
                 )
             }
         }
-        val durableUri = if (uri.scheme == "content" && !hasPersistedReadPermission(context, uri)) {
+        val shouldCopyLocally = uri.scheme == "content" && (
+            source == "photo-picker" ||
+                source == "share-intent" ||
+                !hasPersistedReadPermission(context, uri)
+            )
+        val durableUri = if (shouldCopyLocally) {
             copyContentUriToAppStorage(context, uri, id) ?: uri
         } else {
             uri

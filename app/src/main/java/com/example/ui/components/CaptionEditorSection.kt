@@ -56,6 +56,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -127,6 +128,9 @@ fun CaptionEditorSection(
     var micStatusMessage by remember { mutableStateOf<String?>(null) }
 
     var activeRecognizer by remember { mutableStateOf<SpeechRecognizer?>(null) }
+    val latestCaptions by rememberUpdatedState(captions)
+    val latestOnCaptionsChange by rememberUpdatedState(onCaptionsChange)
+    val latestOnDictatedText by rememberUpdatedState(onDictatedText)
 
     LaunchedEffect(isBusy) {
         if (!isBusy) {
@@ -173,13 +177,13 @@ fun CaptionEditorSection(
                 if (text.isNotEmpty()) {
                     micStatusMessage = "Ditado capturado: \"$text\""
                     if (slotId != null) {
-                        onCaptionsChange(
-                            captions.map { seg ->
+                        latestOnCaptionsChange(
+                            latestCaptions.map { seg ->
                                 if (seg.id == slotId) seg.copy(text = text) else seg
                             }
                         )
                     } else {
-                        onDictatedText(text)
+                        latestOnDictatedText(text)
                     }
                 } else {
                     micStatusMessage = "Nenhuma fala capturada."

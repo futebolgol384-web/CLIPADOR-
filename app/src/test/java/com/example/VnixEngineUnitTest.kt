@@ -568,4 +568,39 @@ class VnixEngineUnitTest {
             top.reason.contains("grito", ignoreCase = true) || top.reason.contains("movimenta", ignoreCase = true)
         )
     }
+
+    @Test
+    fun splitLayout_proportionalScaleAndRatioPreserveZeroDistortion() {
+        val outAspect = 9f / 16f
+        val resolutions = listOf(1920 to 1080, 1080 to 1920, 1280 to 960)
+        for ((srcW, srcH) in resolutions) {
+            var layout = SplitLayoutHelper.defaultLayout(srcW, srcH)
+            for (scale in listOf(0.15f, 0.45f, 0.85f, 1.0f)) {
+                layout = SplitLayoutHelper.withProportionalBoxScale(layout, isFace = true, scale = scale, srcW = srcW, srcH = srcH)
+                layout = SplitLayoutHelper.withProportionalBoxScale(layout, isFace = false, scale = scale, srcW = srcW, srcH = srcH)
+
+                val fRaw = SplitLayoutHelper.faceRect(layout)
+                val fEff = SplitLayoutHelper.effectiveFaceSampleRect(layout, srcW, srcH, outAspect)
+                assertEquals(fRaw.width, fEff.width, 0.002f)
+                assertEquals(fRaw.height, fEff.height, 0.002f)
+
+                val fPixelAspect = (fEff.width * srcW) / (fEff.height * srcH)
+                assertEquals(outAspect / layout.faceRatio, fPixelAspect, 0.02f)
+
+                val gRaw = SplitLayoutHelper.gameRect(layout)
+                val gEff = SplitLayoutHelper.effectiveGameSampleRect(layout, srcW, srcH, outAspect)
+                assertEquals(gRaw.width, gEff.width, 0.002f)
+                assertEquals(gRaw.height, gEff.height, 0.002f)
+
+                val gPixelAspect = (gEff.width * srcW) / (gEff.height * srcH)
+                assertEquals(outAspect / (1f - layout.faceRatio), gPixelAspect, 0.02f)
+            }
+
+            val ratioUpdated = SplitLayoutHelper.withFaceRatioPreservingAspect(layout, 0.50f, srcW, srcH, outAspect)
+            val fAfter = SplitLayoutHelper.effectiveFaceSampleRect(ratioUpdated, srcW, srcH, outAspect)
+            val gAfter = SplitLayoutHelper.effectiveGameSampleRect(ratioUpdated, srcW, srcH, outAspect)
+            assertEquals(outAspect / 0.50f, (fAfter.width * srcW) / (fAfter.height * srcH), 0.02f)
+            assertEquals(outAspect / 0.50f, (gAfter.width * srcW) / (gAfter.height * srcH), 0.02f)
+        }
+    }
 }

@@ -10,8 +10,10 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -76,6 +78,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -90,7 +93,9 @@ import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextMeasurer
@@ -204,69 +209,76 @@ fun EditorScreen(
     // Preserves requested start playhead when clicking "Novo" while switching from an existing clip
     var pendingNewClipStartSec by remember { mutableStateOf<Float?>(null) }
 
-    var clipTitle by remember(activeClip?.id, activeVideo?.id) {
-        mutableStateOf(activeClip?.title ?: "Clipe Manual")
-    }
-    var startSec by remember(activeClip?.id, activeVideo?.id) {
-        val init = activeClip?.startSec ?: pendingNewClipStartSec ?: 0f
-        mutableFloatStateOf(init)
-    }
-    var endSec by remember(activeClip?.id, activeVideo?.id) {
-        val dur = activeVideo?.durationSec ?: 30f
-        val baseStart = activeClip?.startSec ?: pendingNewClipStartSec ?: 0f
-        val targetLen = uiState.settings.targetClipDuration.toFloat()
-        val init = activeClip?.endSec ?: (baseStart + targetLen).coerceAtMost(dur)
-        mutableFloatStateOf(init)
-    }
-    var customDurInput by remember(activeClip?.id, activeVideo?.id) {
-        val dur = activeVideo?.durationSec ?: 30f
-        val baseStart = activeClip?.startSec ?: pendingNewClipStartSec ?: 0f
-        val targetLen = uiState.settings.targetClipDuration.toFloat()
-        val initEnd = activeClip?.endSec ?: (baseStart + targetLen).coerceAtMost(dur)
-        mutableStateOf(((initEnd - baseStart).roundToInt().coerceAtLeast(1)).toString())
-    }
-    LaunchedEffect(activeClip?.id, activeVideo?.id) {
-        if (activeClip == null && pendingNewClipStartSec != null && activeVideo != null) {
-            val targetLen = uiState.settings.targetClipDuration.toFloat().coerceAtMost(activeVideo.durationSec)
-            val s = pendingNewClipStartSec!!.coerceIn(0f, (activeVideo.durationSec - 1f).coerceAtLeast(0f))
-            val e = (s + targetLen).coerceAtMost(activeVideo.durationSec)
-            startSec = s
-            endSec = e
-            customDurInput = ((e - s).roundToInt().coerceAtLeast(1)).toString()
-            pendingNewClipStartSec = null
-        }
+    // Keep one stable MutableState instance per active clip field so pointerInput, polling loops,
+    // and async callbacks never write to a stale delegate after saving or switching clips.
+    val currentSplitKey = activeVideo?.id to activeClip?.id
+    val latestSplitKey by rememberUpdatedState(currentSplitKey)
+
+    var loadedClipStateKey by remember { mutableStateOf<Pair<String?, String?>?>(null) }
+    var clipTitle by remember { mutableStateOf("Clipe Manual") }
+    val startSecState = remember { mutableFloatStateOf(0f) }
+    var startSec by startSecState
+    val endSecState = remember { mutableFloatStateOf(30f) }
+    var endSec by endSecState
+    var customDurInput by remember { mutableStateOf("30") }
+    var resolutionId by remember { mutableStateOf(uiState.settings.defaultResolution.id) }
+    val splitLayoutState = remember { mutableStateOf(SplitLayout()) }
+    var splitLayout by splitLayoutState
+    val captionsState = remember { mutableStateOf<List<CaptionSegment>>(emptyList()) }
+    var captions by captionsState
+    val captionStyleState = remember { mutableStateOf(CaptionStyle()) }
+    var captionStyle by captionStyleState
+    var aiCaptionNotice by remember { mutableStateOf<String?>(null) }
+
+    val safeVideoWidth = activeVideo?.width?.takeIf { it > 0 } ?: 16
+    val safeVideoHeight = activeVideo?.height?.takeIf { it > 0 } ?: 9
+    val videoAspect = remember(safeVideoWidth, safeVideoHeight) {
+        (safeVideoWidth.toFloat() / safeVideoHeight.toFloat()).coerceIn(0.45f, 2.25f)
     }
 
-    var resolutionId by remember(activeClip?.id, activeVideo?.id) {
-        mutableStateOf(activeClip?.resolution ?: uiState.settings.defaultResolution.id)
-    }
-    var splitLayout by remember(activeClip?.id, activeVideo?.id) {
-        val initial = activeClip?.splitJson
+    if (loadedClipStateKey != currentSplitKey) {
+        loadedClipStateKey = currentSplitKey
+        val vidDur = activeVideo?.durationSec ?: 30f
+        val targetLen = uiState.settings.targetClipDuration.toFloat().coerceAtMost(vidDur)
+        val requestedStart = if (activeClip == null) pendingNewClipStartSec else null
+        val initStart = (activeClip?.startSec ?: requestedStart ?: 0f)
+            .coerceIn(0f, (vidDur - 0.5f).coerceAtLeast(0f))
+        val initEnd = (activeClip?.endSec ?: (initStart + targetLen).coerceAtMost(vidDur))
+            .coerceIn((initStart + 0.5f).coerceAtMost(vidDur), vidDur)
+        if (activeClip == null && pendingNewClipStartSec != null) {
+            pendingNewClipStartSec = null
+        }
+
+        clipTitle = activeClip?.title ?: "Clipe Manual"
+        startSec = initStart
+        endSec = initEnd
+        customDurInput = ((initEnd - initStart).roundToInt().coerceAtLeast(1)).toString()
+        resolutionId = activeClip?.resolution ?: uiState.settings.defaultResolution.id
+
+        val initialSplit = activeClip?.splitJson
             ?.takeIf { it.isNotBlank() }
             ?.let { raw -> runCatching { splitJsonParser.decodeFromString<SplitLayout>(raw) }.getOrNull() }
             ?: if (activeVideo != null) {
-                SplitLayoutHelper.defaultLayout(activeVideo.width, activeVideo.height)
+                SplitLayoutHelper.defaultLayout(safeVideoWidth, safeVideoHeight)
             } else {
                 SplitLayout()
             }
-        mutableStateOf(SplitLayoutHelper.clampLayout(initial))
-    }
-    var selectedSplitBox by remember(activeVideo?.id) { mutableStateOf("face") }
-    var captions by remember(activeClip?.id, activeVideo?.id) {
-        val initial = activeClip?.captionsJson
+        splitLayout = SplitLayoutHelper.clampLayout(initialSplit)
+
+        captions = activeClip?.captionsJson
             ?.takeIf { it.isNotBlank() }
             ?.let { raw -> runCatching { splitJsonParser.decodeFromString<List<CaptionSegment>>(raw) }.getOrNull() }
             ?: emptyList()
-        mutableStateOf(initial)
-    }
-    var captionStyle by remember(activeClip?.id, activeVideo?.id) {
-        val initial = activeClip?.captionStyleJson
+
+        val initialCapStyle = activeClip?.captionStyleJson
             ?.takeIf { it.isNotBlank() }
             ?.let { raw -> runCatching { splitJsonParser.decodeFromString<CaptionStyle>(raw) }.getOrNull() }
             ?: CaptionStyle()
-        mutableStateOf(CaptionStyleHelper.clampStyle(initial))
+        captionStyle = CaptionStyleHelper.clampStyle(initialCapStyle)
+        aiCaptionNotice = null
     }
-    var aiCaptionNotice by remember(activeClip?.id, activeVideo?.id) { mutableStateOf<String?>(null) }
+
+    var selectedSplitBox by remember(activeVideo?.id) { mutableStateOf("face") }
     val captionTypeface = remember(captionStyle.fontId, captionStyle.bold) {
         CaptionRenderer.loadTypeface(context, captionStyle.fontId, captionStyle.bold)
     }
@@ -283,15 +295,26 @@ fun EditorScreen(
     var lastPreparedUri by remember { mutableStateOf<String?>(null) }
     var playWarmupUntilMs by remember { mutableLongStateOf(0L) }
     var lastSeekAtMs by remember { mutableLongStateOf(0L) }
+    var lastScrubSeekAtMs by remember { mutableLongStateOf(0L) }
     var segmentSeekLockUntilMs by remember { mutableLongStateOf(0L) }
     var pendingSyncedPlay by remember { mutableStateOf(false) }
     var seekRevision by remember { mutableIntStateOf(0) }
+    var surfaceFrameSeq by remember { mutableIntStateOf(0) }
+    var targetSurfaceFrameSeq by remember { mutableIntStateOf(0) }
+    var seekInFlight by remember { mutableStateOf(false) }
+    var skipNextAutoSeekOnSave by remember { mutableStateOf(false) }
+
+    val markSeekStarted: () -> Unit = {
+        targetSurfaceFrameSeq = surfaceFrameSeq + 1
+        seekInFlight = true
+        lastSeekAtMs = SystemClock.elapsedRealtime()
+    }
 
     val lifecycleOwner = LocalLifecycleOwner.current
     val isLiteMode = uiState.settings.liteMode
     val exoPlayer = remember(context) {
         val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(1500, 6000, 300, 500)
+            .setBufferDurationsMs(3000, 12000, 500, 1000)
             .build()
         val audioAttributes = AudioAttributes.Builder()
             .setUsage(C.USAGE_MEDIA)
@@ -307,15 +330,20 @@ fun EditorScreen(
     val startPlayAtMs: (Long?) -> Unit = { seekTargetMs ->
         val nowMs = SystemClock.elapsedRealtime()
         exoPlayer.setSeekParameters(SeekParameters.DEFAULT)
-        playWarmupUntilMs = nowMs + 550L
-        if (seekTargetMs != null) {
+        playWarmupUntilMs = nowMs + 650L
+        val alreadyReadyAtPos = seekTargetMs != null &&
+            kotlin.math.abs(exoPlayer.currentPosition - seekTargetMs) < 40L &&
+            !seekInFlight &&
+            exoPlayer.playbackState == Player.STATE_READY &&
+            hasRenderedFirstFrame
+        if (seekTargetMs != null && !alreadyReadyAtPos) {
             exoPlayer.pause()
             pendingSyncedPlay = true
-            lastSeekAtMs = nowMs
+            markSeekStarted()
             segmentSeekLockUntilMs = nowMs + 450L
             exoPlayer.seekTo(seekTargetMs)
             seekRevision++
-        } else if (exoPlayer.playbackState == Player.STATE_BUFFERING || !hasRenderedFirstFrame) {
+        } else if (seekInFlight || exoPlayer.playbackState != Player.STATE_READY || !hasRenderedFirstFrame) {
             exoPlayer.pause()
             pendingSyncedPlay = true
             seekRevision++
@@ -325,14 +353,24 @@ fun EditorScreen(
         }
     }
 
-    val previewBufferBitmap = remember(isLiteMode) {
-        val w = if (isLiteMode) 240 else 320
-        val h = if (isLiteMode) 135 else 180
+    val previewBufferBitmap = remember(isLiteMode, safeVideoWidth, safeVideoHeight) {
+        val maxDim = if (isLiteMode) 240 else 320
+        val (w, h) = if (videoAspect >= 1f) {
+            maxDim to (maxDim / videoAspect).roundToInt().coerceAtLeast(64)
+        } else {
+            (maxDim * videoAspect).roundToInt().coerceAtLeast(64) to maxDim
+        }
         Bitmap.createBitmap(w, h, Bitmap.Config.RGB_565)
     }
     val previewImageBitmap = remember(previewBufferBitmap) {
         previewBufferBitmap.asImageBitmap()
     }
+    val latestPreviewBufferBitmap by rememberUpdatedState(previewBufferBitmap)
+    val latestActiveVideo by rememberUpdatedState(activeVideo)
+    val latestStartSec by rememberUpdatedState(startSec)
+    val latestEndSec by rememberUpdatedState(endSec)
+    val latestLoopSegment by rememberUpdatedState(loopSegment)
+    val latestPlayerError by rememberUpdatedState(playerError)
     var previewTick by remember { mutableIntStateOf(0) }
     var pendingCaptureCount by remember { mutableIntStateOf(0) }
 
@@ -348,12 +386,16 @@ fun EditorScreen(
                 }
                 override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
                     hasRenderedFirstFrame = false
-                    pendingCaptureCount = 2
+                    seekInFlight = false
+                    pendingCaptureCount = 0
                     return true
                 }
                 override fun onSurfaceTextureUpdated(surface: SurfaceTexture) {
-                    if (!hasRenderedFirstFrame) {
-                        hasRenderedFirstFrame = true
+                    hasRenderedFirstFrame = true
+                    surfaceFrameSeq++
+                    if (seekInFlight && surfaceFrameSeq >= targetSurfaceFrameSeq) {
+                        seekInFlight = false
+                        pendingCaptureCount = maxOf(pendingCaptureCount, 1)
                     }
                 }
             }
@@ -376,11 +418,14 @@ fun EditorScreen(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    DisposableEffect(exoPlayer, previewBufferBitmap) {
+    DisposableEffect(exoPlayer) {
         val captureNow = {
-            if (textureView.isAvailable && textureView.width > 0 && textureView.height > 0 && !previewBufferBitmap.isRecycled) {
+            val bmp = latestPreviewBufferBitmap
+            if (!exoPlayer.isPlaying && !pendingSyncedPlay && !seekInFlight &&
+                textureView.isAvailable && textureView.width > 0 && textureView.height > 0 && !bmp.isRecycled
+            ) {
                 runCatching {
-                    textureView.getBitmap(previewBufferBitmap)
+                    textureView.getBitmap(bmp)
                     previewTick++
                 }
             }
@@ -389,9 +434,9 @@ fun EditorScreen(
             override fun onIsPlayingChanged(playing: Boolean) {
                 isPlaying = playing
                 if (playing) {
-                    playWarmupUntilMs = SystemClock.elapsedRealtime() + 550L
-                } else if (hasRenderedFirstFrame) {
-                    pendingCaptureCount = 2
+                    playWarmupUntilMs = SystemClock.elapsedRealtime() + 650L
+                } else if (hasRenderedFirstFrame && !seekInFlight) {
+                    pendingCaptureCount = maxOf(pendingCaptureCount, 2)
                 }
             }
 
@@ -399,18 +444,24 @@ fun EditorScreen(
                 isBuffering = playbackState == Player.STATE_BUFFERING
                 if (playbackState == Player.STATE_READY) {
                     playerError = null
-                    pendingCaptureCount = 2
-                    if (!exoPlayer.isPlaying && !pendingSyncedPlay) {
+                    pendingCaptureCount = maxOf(pendingCaptureCount, 2)
+                    if (!exoPlayer.isPlaying && !pendingSyncedPlay && !seekInFlight) {
                         textureView.post { captureNow() }
                     }
+                } else if (playbackState == Player.STATE_ENDED) {
+                    seekInFlight = false
                 }
             }
 
             override fun onRenderedFirstFrame() {
                 hasRenderedFirstFrame = true
+                surfaceFrameSeq++
+                if (seekInFlight && surfaceFrameSeq >= targetSurfaceFrameSeq) {
+                    seekInFlight = false
+                }
                 playerError = null
-                pendingCaptureCount = 2
-                if (!exoPlayer.isPlaying && !pendingSyncedPlay) {
+                pendingCaptureCount = maxOf(pendingCaptureCount, 2)
+                if (!exoPlayer.isPlaying && !pendingSyncedPlay && !seekInFlight) {
                     textureView.post { captureNow() }
                 }
             }
@@ -419,6 +470,7 @@ fun EditorScreen(
                 isBuffering = false
                 isPlaying = false
                 pendingSyncedPlay = false
+                seekInFlight = false
                 segmentPlayActive = false
                 playerError = "Não foi possível abrir este vídeo (${error.errorCodeName}). Toque em Recarregar ou reimporte."
             }
@@ -434,16 +486,19 @@ fun EditorScreen(
 
     LaunchedEffect(pendingSyncedPlay, seekRevision) {
         if (pendingSyncedPlay) {
-            val deadlineMs = SystemClock.elapsedRealtime() + 1800L
-            delay(35L)
+            val deadlineMs = SystemClock.elapsedRealtime() + 1400L
+            delay(25L)
             while (pendingSyncedPlay && SystemClock.elapsedRealtime() < deadlineMs) {
-                val ready = exoPlayer.playbackState == Player.STATE_READY && hasRenderedFirstFrame
+                val ready = !seekInFlight &&
+                    exoPlayer.playbackState == Player.STATE_READY &&
+                    hasRenderedFirstFrame
                 if (ready) break
-                delay(25L)
+                delay(20L)
             }
-            if (pendingSyncedPlay && playerError == null) {
+            seekInFlight = false
+            if (pendingSyncedPlay && playerError == null && exoPlayer.playbackState != Player.STATE_IDLE) {
                 val nowMs = SystemClock.elapsedRealtime()
-                playWarmupUntilMs = nowMs + 550L
+                playWarmupUntilMs = nowMs + 650L
                 segmentSeekLockUntilMs = maxOf(segmentSeekLockUntilMs, nowMs + 350L)
                 pendingSyncedPlay = false
                 exoPlayer.play()
@@ -456,6 +511,7 @@ fun EditorScreen(
     LaunchedEffect(activeVideo?.uriString, reloadNonce) {
         pendingSyncedPlay = false
         segmentPlayActive = false
+        seekInFlight = false
         if (activeVideo != null) {
             playerError = null
             hasRenderedFirstFrame = false
@@ -474,7 +530,7 @@ fun EditorScreen(
                 exoPlayer.setSeekParameters(SeekParameters.DEFAULT)
                 exoPlayer.setMediaItem(MediaProbe.buildMediaItem(uri))
                 exoPlayer.prepare()
-                lastSeekAtMs = SystemClock.elapsedRealtime()
+                markSeekStarted()
                 exoPlayer.seekTo((startSec * 1000f).toLong())
                 lastPreparedUri = activeVideo.uriString
                 currentTimeSec = startSec
@@ -490,6 +546,10 @@ fun EditorScreen(
     }
 
     LaunchedEffect(activeClip?.id) {
+        if (skipNextAutoSeekOnSave) {
+            skipNextAutoSeekOnSave = false
+            return@LaunchedEffect
+        }
         pendingSyncedPlay = false
         segmentPlayActive = false
         if (activeClip != null && playerError == null && activeVideo != null) {
@@ -498,7 +558,7 @@ fun EditorScreen(
                 if (kotlin.math.abs(exoPlayer.currentPosition - targetMs) > 150L) {
                     exoPlayer.pause()
                     exoPlayer.setSeekParameters(SeekParameters.DEFAULT)
-                    lastSeekAtMs = SystemClock.elapsedRealtime()
+                    markSeekStarted()
                     exoPlayer.seekTo(targetMs)
                     pendingCaptureCount = 2
                 }
@@ -507,22 +567,23 @@ fun EditorScreen(
         }
     }
 
-    LaunchedEffect(activeVideo?.id, isLiteMode, previewBufferBitmap, playerError) {
+    LaunchedEffect(exoPlayer, previewBufferBitmap, isLiteMode) {
         var lastPosMs = -1L
         var lastCaptureMs = 0L
-        val safeDurSec = activeVideo?.durationSec?.coerceAtLeast(0.5f) ?: 1f
-        val captureMinIntervalMs = if (isLiteMode) 220L else 140L
+        val captureMinIntervalMs = if (isLiteMode) 500L else 360L
         while (true) {
-            if (activeVideo != null && playerError == null) {
+            val vid = latestActiveVideo
+            if (vid != null && latestPlayerError == null) {
+                val safeDurSec = vid.durationSec.coerceAtLeast(0.5f)
                 val nowMs = SystemClock.elapsedRealtime()
                 val posMs = exoPlayer.currentPosition.coerceAtLeast(0L)
                 val posSec = (posMs / 1000f).coerceIn(0f, safeDurSec)
                 if (!pendingSyncedPlay && kotlin.math.abs(currentTimeSec - posSec) > 0.02f) {
                     currentTimeSec = posSec
                 }
-                if (segmentPlayActive && !pendingSyncedPlay && nowMs >= segmentSeekLockUntilMs && posSec >= endSec) {
-                    if (loopSegment) {
-                        startPlayAtMs((startSec * 1000f).toLong())
+                if (segmentPlayActive && !pendingSyncedPlay && !seekInFlight && nowMs >= segmentSeekLockUntilMs && posSec >= latestEndSec) {
+                    if (latestLoopSegment) {
+                        startPlayAtMs((latestStartSec * 1000f).toLong())
                     } else {
                         exoPlayer.pause()
                         segmentPlayActive = false
@@ -530,14 +591,14 @@ fun EditorScreen(
                 }
                 if (posMs != lastPosMs) {
                     lastPosMs = posMs
-                    if (hasRenderedFirstFrame && !isPlaying) {
+                    if (hasRenderedFirstFrame && !isPlaying && !seekInFlight) {
                         pendingCaptureCount = maxOf(pendingCaptureCount, 2)
                     }
                 }
-                val isReadyOrFrame = hasRenderedFirstFrame && exoPlayer.playbackState == Player.STATE_READY
-                val pastWarmup = nowMs >= lastSeekAtMs + 180L && (!isPlaying || nowMs >= playWarmupUntilMs)
+                val isReadyOrFrame = hasRenderedFirstFrame && !seekInFlight && exoPlayer.playbackState == Player.STATE_READY
+                val pastWarmup = nowMs >= lastSeekAtMs + 200L && (!isPlaying || nowMs >= playWarmupUntilMs)
                 val captureDue = if (isPlaying) {
-                    pastWarmup && (nowMs - lastCaptureMs >= captureMinIntervalMs)
+                    !pendingSyncedPlay && pastWarmup && (nowMs - lastCaptureMs >= captureMinIntervalMs)
                 } else {
                     !pendingSyncedPlay && nowMs >= lastSeekAtMs + 120L && pendingCaptureCount > 0
                 }
@@ -550,7 +611,7 @@ fun EditorScreen(
                     }
                 }
             }
-            delay(if (isPlaying) 75L else 170L)
+            delay(if (isPlaying) 90L else 170L)
         }
     }
 
@@ -660,6 +721,9 @@ fun EditorScreen(
                                 startSec = targetStart
                                 endSec = (targetStart + targetLen).coerceAtMost(activeVideo.durationSec)
                                 customDurInput = ((endSec - startSec).roundToInt().coerceAtLeast(1)).toString()
+                                captions = emptyList()
+                                aiCaptionNotice = null
+                                splitLayout = SplitLayoutHelper.defaultLayout(safeVideoWidth, safeVideoHeight)
                                 pendingNewClipStartSec = null
                             } else {
                                 onSelectClip(null)
@@ -716,6 +780,9 @@ fun EditorScreen(
             val clampedSplit = SplitLayoutHelper.clampLayout(splitLayout)
 
             val saveArgs: () -> Unit = {
+                if (activeClip == null) {
+                    skipNextAutoSeekOnSave = true
+                }
                 onSaveClip(
                     activeClip?.id,
                     activeVideo.id,
@@ -761,20 +828,34 @@ fun EditorScreen(
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .aspectRatio(
-                                    (activeVideo.width.toFloat() / activeVideo.height.coerceAtLeast(1))
-                                        .coerceIn(0.56f, 2.2f)
-                                )
+                                .aspectRatio(videoAspect)
                                 .clip(RoundedCornerShape(12.dp))
                                 .background(Color.Black)
-                                .pointerInput(activeVideo.id) {
-                                    detectTapGestures { tapOffset ->
-                                        val nx = (tapOffset.x / size.width.toFloat().coerceAtLeast(1f)).coerceIn(0f, 1f)
-                                        val ny = (tapOffset.y / size.height.toFloat().coerceAtLeast(1f)).coerceIn(0f, 1f)
-                                        val fRect = SplitLayoutHelper.faceRect(splitLayout)
-                                        val gRect = SplitLayoutHelper.gameRect(splitLayout)
-                                        val inFace = nx in fRect.left..fRect.right && ny in fRect.top..fRect.bottom
-                                        val inGame = nx in gRect.left..gRect.right && ny in gRect.top..gRect.bottom
+                                .pointerInput(activeVideo.id, activeClip?.id, safeVideoWidth, safeVideoHeight) {
+                                    val touchSlop = (viewConfiguration.touchSlop * 0.35f).coerceAtLeast(3f)
+                                    awaitEachGesture {
+                                        val down = awaitFirstDown(requireUnconsumed = false)
+                                        val wPx = size.width.toFloat().coerceAtLeast(1f)
+                                        val hPx = size.height.toFloat().coerceAtLeast(1f)
+                                        val nx = (down.position.x / wPx).coerceIn(0f, 1f)
+                                        val ny = (down.position.y / hPx).coerceIn(0f, 1f)
+
+                                        val currentBefore = SplitLayoutHelper.clampLayout(splitLayoutState.value)
+                                        val fRect = SplitLayoutHelper.effectiveFaceSampleRect(
+                                            currentBefore,
+                                            safeVideoWidth,
+                                            safeVideoHeight
+                                        )
+                                        val gRect = SplitLayoutHelper.effectiveGameSampleRect(
+                                            currentBefore,
+                                            safeVideoWidth,
+                                            safeVideoHeight
+                                        )
+                                        val hitPad = 0.025f
+                                        val inFace = nx in (fRect.left - hitPad)..(fRect.right + hitPad) &&
+                                            ny in (fRect.top - hitPad)..(fRect.bottom + hitPad)
+                                        val inGame = nx in (gRect.left - hitPad)..(gRect.right + hitPad) &&
+                                            ny in (gRect.top - hitPad)..(gRect.bottom + hitPad)
                                         when {
                                             inFace && !inGame -> selectedSplitBox = "face"
                                             inGame && !inFace -> selectedSplitBox = "game"
@@ -784,41 +865,75 @@ fun EditorScreen(
                                                 selectedSplitBox = if (dFace <= dGame) "face" else "game"
                                             }
                                         }
-                                    }
-                                }
-                                .pointerInput(activeVideo.id) {
-                                    detectTransformGestures { _, pan, zoomChange, _ ->
-                                        if (pan == Offset.Zero && zoomChange == 1f) return@detectTransformGestures
-                                        val dx = pan.x / size.width.toFloat().coerceAtLeast(1f)
-                                        val dy = pan.y / size.height.toFloat().coerceAtLeast(1f)
-                                        val cur = splitLayout
-                                        val updated = if (selectedSplitBox == "face") {
-                                            cur.copy(
-                                                faceCx = cur.faceCx + dx,
-                                                faceCy = cur.faceCy + dy,
-                                                faceW = cur.faceW * zoomChange,
-                                                faceH = cur.faceH * zoomChange
-                                            )
-                                        } else {
-                                            cur.copy(
-                                                gameCx = cur.gameCx + dx,
-                                                gameCy = cur.gameCy + dy,
-                                                gameW = cur.gameW * zoomChange,
-                                                gameH = cur.gameH * zoomChange
-                                            )
+
+                                        var dragActive = false
+                                        var totalPanPx = Offset.Zero
+                                        while (true) {
+                                            val event = awaitPointerEvent(PointerEventPass.Main)
+                                            val pressed = event.changes.filter { it.pressed }
+                                            if (pressed.isEmpty()) break
+
+                                            val zoomChange = event.calculateZoom()
+                                            val pan = event.calculatePan()
+                                            totalPanPx += pan
+
+                                            val isMultiTouch = pressed.size >= 2 ||
+                                                kotlin.math.abs(zoomChange - 1f) > 0.004f
+                                            if (!dragActive && (isMultiTouch || hypot(totalPanPx.x, totalPanPx.y) >= touchSlop)) {
+                                                dragActive = true
+                                            }
+
+                                            if (dragActive) {
+                                                event.changes.forEach { if (it.positionChanged()) it.consume() }
+                                                val dx = pan.x / wPx
+                                                val dy = pan.y / hPx
+                                                val cur = SplitLayoutHelper.clampLayout(splitLayoutState.value)
+                                                val isFace = selectedSplitBox == "face"
+                                                val baseMoved = if (isFace) {
+                                                    cur.copy(faceCx = cur.faceCx + dx, faceCy = cur.faceCy + dy)
+                                                } else {
+                                                    cur.copy(gameCx = cur.gameCx + dx, gameCy = cur.gameCy + dy)
+                                                }
+                                                val updated = if (isMultiTouch && kotlin.math.abs(zoomChange - 1f) > 0.001f) {
+                                                    if (baseMoved.fitMode != SplitLayoutHelper.FIT_STRETCH) {
+                                                        val curScale = SplitLayoutHelper.proportionalScaleOf(
+                                                            baseMoved,
+                                                            isFace,
+                                                            safeVideoWidth,
+                                                            safeVideoHeight
+                                                        )
+                                                        SplitLayoutHelper.withProportionalBoxScale(
+                                                            baseMoved,
+                                                            isFace,
+                                                            curScale * zoomChange,
+                                                            safeVideoWidth,
+                                                            safeVideoHeight
+                                                        )
+                                                    } else {
+                                                        if (isFace) {
+                                                            baseMoved.copy(
+                                                                faceW = baseMoved.faceW * zoomChange,
+                                                                faceH = baseMoved.faceH * zoomChange
+                                                            )
+                                                        } else {
+                                                            baseMoved.copy(
+                                                                gameW = baseMoved.gameW * zoomChange,
+                                                                gameH = baseMoved.gameH * zoomChange
+                                                            )
+                                                        }
+                                                    }
+                                                } else {
+                                                    baseMoved
+                                                }
+                                                splitLayoutState.value = SplitLayoutHelper.clampLayout(updated)
+                                            }
                                         }
-                                        splitLayout = SplitLayoutHelper.clampLayout(updated)
                                     }
                                 },
                             contentAlignment = Alignment.Center
                         ) {
                             AndroidView(
                                 factory = { textureView },
-                                update = { tv ->
-                                    if (tv.isAvailable && !hasRenderedFirstFrame) {
-                                        exoPlayer.setVideoTextureView(tv)
-                                    }
-                                },
                                 modifier = Modifier.fillMaxSize()
                             )
                             Canvas(
@@ -826,8 +941,16 @@ fun EditorScreen(
                                     .fillMaxSize()
                                     .testTag("split_overlay_canvas")
                             ) {
-                                val fRect = SplitLayoutHelper.faceRect(clampedSplit)
-                                val gRect = SplitLayoutHelper.gameRect(clampedSplit)
+                                val fRect = SplitLayoutHelper.effectiveFaceSampleRect(
+                                    clampedSplit,
+                                    safeVideoWidth,
+                                    safeVideoHeight
+                                )
+                                val gRect = SplitLayoutHelper.effectiveGameSampleRect(
+                                    clampedSplit,
+                                    safeVideoWidth,
+                                    safeVideoHeight
+                                )
                                 if (selectedSplitBox == "face") {
                                     drawSplitOverlayBox(gRect, "JOGO", VnixEmerald, isSelected = false, textMeasurer)
                                     drawSplitOverlayBox(fRect, "ROSTO", VnixPrimary, isSelected = true, textMeasurer)
@@ -854,10 +977,18 @@ fun EditorScreen(
                                         color = VnixCoral
                                     )
                                     Spacer(Modifier.height(10.dp))
-                                    OutlinedButton(onClick = { reloadNonce++ }) {
-                                        Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
-                                        Spacer(Modifier.width(6.dp))
-                                        Text("Recarregar Vídeo")
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        OutlinedButton(onClick = { reloadNonce++ }) {
+                                            Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                                            Spacer(Modifier.width(6.dp))
+                                            Text("Recarregar Vídeo")
+                                        }
+                                        Button(onClick = onGoToImport) {
+                                            Text("Importar Vídeo")
+                                        }
                                     }
                                 }
                             }
@@ -872,9 +1003,20 @@ fun EditorScreen(
                                 pendingSyncedPlay = false
                                 segmentPlayActive = false
                                 currentTimeSec = v
-                                exoPlayer.setSeekParameters(SeekParameters.CLOSEST_SYNC)
-                                lastSeekAtMs = SystemClock.elapsedRealtime()
-                                exoPlayer.seekTo((v * 1000f).toLong())
+                                val nowMs = SystemClock.elapsedRealtime()
+                                if (nowMs - lastScrubSeekAtMs >= 90L) {
+                                    lastScrubSeekAtMs = nowMs
+                                    exoPlayer.setSeekParameters(SeekParameters.CLOSEST_SYNC)
+                                    markSeekStarted()
+                                    exoPlayer.seekTo((v * 1000f).toLong())
+                                }
+                            },
+                            onSeekFinished = {
+                                pendingSyncedPlay = false
+                                exoPlayer.setSeekParameters(SeekParameters.DEFAULT)
+                                markSeekStarted()
+                                exoPlayer.seekTo((currentTimeSec * 1000f).toLong())
+                                pendingCaptureCount = 2
                             }
                         )
 
@@ -906,10 +1048,11 @@ fun EditorScreen(
                             val frameStep = 1f / activeVideo.fps.coerceIn(15f, 60f)
                             IconButton(onClick = {
                                 pendingSyncedPlay = false
+                                segmentPlayActive = false
                                 exoPlayer.pause()
                                 exoPlayer.setSeekParameters(SeekParameters.DEFAULT)
                                 val t = (currentTimeSec - frameStep).coerceAtLeast(0f)
-                                lastSeekAtMs = SystemClock.elapsedRealtime()
+                                markSeekStarted()
                                 exoPlayer.seekTo((t * 1000f).toLong())
                                 currentTimeSec = t
                             }) {
@@ -917,9 +1060,10 @@ fun EditorScreen(
                             }
                             IconButton(onClick = {
                                 pendingSyncedPlay = false
+                                segmentPlayActive = false
                                 exoPlayer.setSeekParameters(SeekParameters.DEFAULT)
                                 val t = (currentTimeSec - 1f).coerceAtLeast(0f)
-                                lastSeekAtMs = SystemClock.elapsedRealtime()
+                                markSeekStarted()
                                 exoPlayer.seekTo((t * 1000f).toLong())
                                 currentTimeSec = t
                             }) {
@@ -946,15 +1090,16 @@ fun EditorScreen(
                                     .testTag("editor_play_pause_button")
                             ) {
                                 Icon(
-                                    if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                                    contentDescription = if (isPlaying) "Pausar" else "Reproduzir"
+                                    if (isPlaying || pendingSyncedPlay) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                                    contentDescription = if (isPlaying || pendingSyncedPlay) "Pausar" else "Reproduzir"
                                 )
                             }
                             IconButton(onClick = {
                                 pendingSyncedPlay = false
+                                segmentPlayActive = false
                                 exoPlayer.setSeekParameters(SeekParameters.DEFAULT)
                                 val t = (currentTimeSec + 1f).coerceAtMost(activeVideo.durationSec)
-                                lastSeekAtMs = SystemClock.elapsedRealtime()
+                                markSeekStarted()
                                 exoPlayer.seekTo((t * 1000f).toLong())
                                 currentTimeSec = t
                             }) {
@@ -962,10 +1107,11 @@ fun EditorScreen(
                             }
                             IconButton(onClick = {
                                 pendingSyncedPlay = false
+                                segmentPlayActive = false
                                 exoPlayer.pause()
                                 exoPlayer.setSeekParameters(SeekParameters.DEFAULT)
                                 val t = (currentTimeSec + frameStep).coerceAtMost(activeVideo.durationSec)
-                                lastSeekAtMs = SystemClock.elapsedRealtime()
+                                markSeekStarted()
                                 exoPlayer.seekTo((t * 1000f).toLong())
                                 currentTimeSec = t
                             }) {
@@ -1185,8 +1331,8 @@ fun EditorScreen(
                                 OutlinedButton(
                                     onClick = {
                                         splitLayout = SplitLayoutHelper.defaultLayout(
-                                            activeVideo.width,
-                                            activeVideo.height
+                                            safeVideoWidth,
+                                            safeVideoHeight
                                         )
                                     },
                                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
@@ -1243,62 +1389,168 @@ fun EditorScreen(
 
                             Text(
                                 text = if (editingFace) {
-                                    "Toque no player acima e arraste/faça pinça na caixa azul até pegar o rosto."
+                                    "Arraste a caixa azul no player ou use as barras abaixo para enquadrar o rosto."
                                 } else {
-                                    "Toque no player acima e arraste/faça pinça na caixa verde sobre a área do jogo."
+                                    "Arraste a caixa verde no player ou use as barras abaixo para enquadrar o jogo."
                                 },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.fillMaxWidth()
                             )
 
-                            val curBoxW = (if (editingFace) clampedSplit.faceW else clampedSplit.gameW).coerceIn(0.04f, 1f)
-                            val curBoxH = (if (editingFace) clampedSplit.faceH else clampedSplit.gameH).coerceIn(0.04f, 1f)
+                            val isCover = clampedSplit.fitMode != SplitLayoutHelper.FIT_STRETCH
                             val activeColor = if (editingFace) VnixPrimary else VnixEmerald
+                            val effRect = if (editingFace) {
+                                SplitLayoutHelper.effectiveFaceSampleRect(clampedSplit, safeVideoWidth, safeVideoHeight)
+                            } else {
+                                SplitLayoutHelper.effectiveGameSampleRect(clampedSplit, safeVideoWidth, safeVideoHeight)
+                            }
+                            val halfW = effRect.width / 2f
+                            val minCx = halfW
+                            val maxCx = (1f - halfW).coerceAtLeast(minCx)
+                            val spanX = maxCx - minCx
+                            val posXFrac = if (spanX > 0.002f) ((effRect.centerX - minCx) / spanX).coerceIn(0f, 1f) else 0.5f
+
+                            val halfH = effRect.height / 2f
+                            val minCy = halfH
+                            val maxCy = (1f - halfH).coerceAtLeast(minCy)
+                            val spanY = maxCy - minCy
+                            val posYFrac = if (spanY > 0.002f) ((effRect.centerY - minCy) / spanY).coerceIn(0f, 1f) else 0.5f
 
                             Column(modifier = Modifier.fillMaxWidth()) {
+                                if (isCover) {
+                                    val boxScale = SplitLayoutHelper.proportionalScaleOf(
+                                        clampedSplit,
+                                        editingFace,
+                                        safeVideoWidth,
+                                        safeVideoHeight
+                                    )
+                                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                        Text("Zoom / Tamanho da caixa", style = MaterialTheme.typography.bodySmall)
+                                        Text(
+                                            text = "${(boxScale * 100f).roundToInt()}%",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = activeColor
+                                        )
+                                    }
+                                    Slider(
+                                        value = boxScale,
+                                        onValueChange = { newScale ->
+                                            splitLayout = SplitLayoutHelper.withProportionalBoxScale(
+                                                clampedSplit,
+                                                editingFace,
+                                                newScale,
+                                                safeVideoWidth,
+                                                safeVideoHeight
+                                            )
+                                        },
+                                        valueRange = 0.08f..1.0f,
+                                        modifier = Modifier.testTag("split_box_width_slider")
+                                    )
+                                } else {
+                                    val curBoxW = clampedSplit.let { if (editingFace) it.faceW else it.gameW }.coerceIn(0.04f, 1f)
+                                    val curBoxH = clampedSplit.let { if (editingFace) it.faceH else it.gameH }.coerceIn(0.04f, 1f)
+                                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                        Text("Largura da caixa", style = MaterialTheme.typography.bodySmall)
+                                        Text(
+                                            text = "${(curBoxW * 100f).roundToInt()}%",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = activeColor
+                                        )
+                                    }
+                                    Slider(
+                                        value = curBoxW,
+                                        onValueChange = { newW ->
+                                            val updated = if (editingFace) {
+                                                clampedSplit.copy(faceW = newW)
+                                            } else {
+                                                clampedSplit.copy(gameW = newW)
+                                            }
+                                            splitLayout = SplitLayoutHelper.clampLayout(updated)
+                                        },
+                                        valueRange = 0.04f..1.0f,
+                                        modifier = Modifier.testTag("split_box_width_slider")
+                                    )
+
+                                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                        Text("Altura da caixa", style = MaterialTheme.typography.bodySmall)
+                                        Text(
+                                            text = "${(curBoxH * 100f).roundToInt()}%",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = activeColor
+                                        )
+                                    }
+                                    Slider(
+                                        value = curBoxH,
+                                        onValueChange = { newH ->
+                                            val updated = if (editingFace) {
+                                                clampedSplit.copy(faceH = newH)
+                                            } else {
+                                                clampedSplit.copy(gameH = newH)
+                                            }
+                                            splitLayout = SplitLayoutHelper.clampLayout(updated)
+                                        },
+                                        valueRange = 0.04f..1.0f,
+                                        modifier = Modifier.testTag("split_box_height_slider")
+                                    )
+                                }
+
                                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                    Text("Largura da caixa", style = MaterialTheme.typography.bodySmall)
+                                    Text("Posição horizontal", style = MaterialTheme.typography.bodySmall)
                                     Text(
-                                        text = "${(curBoxW * 100f).roundToInt()}%",
+                                        text = if (spanX > 0.002f) "${(posXFrac * 100f).roundToInt()}%" else "100% largura",
                                         style = MaterialTheme.typography.labelMedium,
                                         color = activeColor
                                     )
                                 }
                                 Slider(
-                                    value = curBoxW,
-                                    onValueChange = { newW ->
-                                        val updated = if (editingFace) {
-                                            clampedSplit.copy(faceW = newW)
+                                    value = posXFrac,
+                                    enabled = spanX > 0.002f,
+                                    onValueChange = { frac ->
+                                        val targetCx = minCx + frac * spanX
+                                        val base = if (isCover) {
+                                            SplitLayoutHelper.syncCoverBoxes(clampedSplit, safeVideoWidth, safeVideoHeight)
                                         } else {
-                                            clampedSplit.copy(gameW = newW)
+                                            clampedSplit
+                                        }
+                                        val updated = if (editingFace) {
+                                            base.copy(faceCx = targetCx)
+                                        } else {
+                                            base.copy(gameCx = targetCx)
                                         }
                                         splitLayout = SplitLayoutHelper.clampLayout(updated)
                                     },
-                                    valueRange = 0.04f..1.0f,
-                                    modifier = Modifier.testTag("split_box_width_slider")
+                                    valueRange = 0f..1f,
+                                    modifier = Modifier.testTag("split_box_x_slider")
                                 )
 
                                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                    Text("Altura da caixa", style = MaterialTheme.typography.bodySmall)
+                                    Text("Posição vertical", style = MaterialTheme.typography.bodySmall)
                                     Text(
-                                        text = "${(curBoxH * 100f).roundToInt()}%",
+                                        text = if (spanY > 0.002f) "${(posYFrac * 100f).roundToInt()}%" else "100% altura (reduza o zoom)",
                                         style = MaterialTheme.typography.labelMedium,
                                         color = activeColor
                                     )
                                 }
                                 Slider(
-                                    value = curBoxH,
-                                    onValueChange = { newH ->
-                                        val updated = if (editingFace) {
-                                            clampedSplit.copy(faceH = newH)
+                                    value = posYFrac,
+                                    enabled = spanY > 0.002f,
+                                    onValueChange = { frac ->
+                                        val targetCy = minCy + frac * spanY
+                                        val base = if (isCover) {
+                                            SplitLayoutHelper.syncCoverBoxes(clampedSplit, safeVideoWidth, safeVideoHeight)
                                         } else {
-                                            clampedSplit.copy(gameH = newH)
+                                            clampedSplit
+                                        }
+                                        val updated = if (editingFace) {
+                                            base.copy(faceCy = targetCy)
+                                        } else {
+                                            base.copy(gameCy = targetCy)
                                         }
                                         splitLayout = SplitLayoutHelper.clampLayout(updated)
                                     },
-                                    valueRange = 0.04f..1.0f,
-                                    modifier = Modifier.testTag("split_box_height_slider")
+                                    valueRange = 0f..1f,
+                                    modifier = Modifier.testTag("split_box_y_slider")
                                 )
 
                                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
@@ -1312,8 +1564,11 @@ fun EditorScreen(
                                 Slider(
                                     value = clampedSplit.faceRatio.coerceIn(0.25f, 0.55f),
                                     onValueChange = { newRatio ->
-                                        splitLayout = SplitLayoutHelper.clampLayout(
-                                            clampedSplit.copy(faceRatio = newRatio)
+                                        splitLayout = SplitLayoutHelper.withFaceRatioPreservingAspect(
+                                            clampedSplit,
+                                            newRatio,
+                                            safeVideoWidth,
+                                            safeVideoHeight
                                         )
                                     },
                                     valueRange = 0.25f..0.55f,
@@ -1326,10 +1581,15 @@ fun EditorScreen(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
-                                val isCover = clampedSplit.fitMode != SplitLayoutHelper.FIT_STRETCH
                                 FilterChip(
                                     selected = isCover,
-                                    onClick = { splitLayout = clampedSplit.copy(fitMode = SplitLayoutHelper.FIT_COVER) },
+                                    onClick = {
+                                        splitLayout = SplitLayoutHelper.syncCoverBoxes(
+                                            clampedSplit,
+                                            safeVideoWidth,
+                                            safeVideoHeight
+                                        )
+                                    },
                                     label = { Text("Preencher (sem distorcer)") },
                                     modifier = Modifier.testTag("split_fit_cover_chip")
                                 )
@@ -1353,8 +1613,8 @@ fun EditorScreen(
                                 previewBufferHeight = previewBufferBitmap.height,
                                 isTextureAvailableProvider = { textureView.isAvailable && hasRenderedFirstFrame },
                                 clampedSplit = clampedSplit,
-                                videoWidth = activeVideo.width,
-                                videoHeight = activeVideo.height,
+                                videoWidth = safeVideoWidth,
+                                videoHeight = safeVideoHeight,
                                 relTimeProvider = { (currentTimeSec - startSec).coerceAtLeast(0f) },
                                 isPlaying = isPlaying,
                                 captions = captions,
@@ -1386,13 +1646,17 @@ fun EditorScreen(
                                 onStyleChange = { captionStyle = CaptionStyleHelper.clampStyle(it) },
                                 onCaptionsChange = { captions = it },
                                 onDetectSpeechSlots = {
+                                    val targetKey = currentSplitKey
                                     aiCaptionNotice = null
                                     onDetectSpeechSlots(activeVideo.id, startSec, endSec) { slots ->
-                                        captions = slots
-                                        captionStyle = captionStyle.copy(enabled = true)
+                                        if (latestSplitKey == targetKey) {
+                                            captions = slots
+                                            captionStyle = captionStyle.copy(enabled = true)
+                                        }
                                     }
                                 },
                                 onTranscribeAudio = { languageTag, onProgress ->
+                                    val targetKey = currentSplitKey
                                     aiCaptionNotice = null
                                     onTranscribeAudio(
                                         activeVideo.id,
@@ -1402,12 +1666,15 @@ fun EditorScreen(
                                         languageTag,
                                         onProgress
                                     ) { res ->
-                                        captions = res.segments
-                                        aiCaptionNotice = if (res.usedPlaceholderSlots) res.statusMessage else null
-                                        captionStyle = captionStyle.copy(enabled = true)
+                                        if (latestSplitKey == targetKey) {
+                                            captions = res.segments
+                                            aiCaptionNotice = if (res.usedPlaceholderSlots) res.statusMessage else null
+                                            captionStyle = captionStyle.copy(enabled = true)
+                                        }
                                     }
                                 },
                                 onAutoSyncScript = { rawText ->
+                                    val targetKey = currentSplitKey
                                     onAutoSyncScript(
                                         activeVideo.id,
                                         startSec,
@@ -1415,11 +1682,14 @@ fun EditorScreen(
                                         rawText,
                                         captionStyle.maxWordsPerChunk
                                     ) { synced ->
-                                        captions = synced
-                                        captionStyle = captionStyle.copy(enabled = true)
+                                        if (latestSplitKey == targetKey) {
+                                            captions = synced
+                                            captionStyle = captionStyle.copy(enabled = true)
+                                        }
                                     }
                                 },
                                 onDictatedText = { spoken ->
+                                    val targetKey = currentSplitKey
                                     onAutoSyncScript(
                                         activeVideo.id,
                                         startSec,
@@ -1427,23 +1697,29 @@ fun EditorScreen(
                                         spoken,
                                         captionStyle.maxWordsPerChunk
                                     ) { synced ->
-                                        captions = synced
-                                        captionStyle = captionStyle.copy(enabled = true)
+                                        if (latestSplitKey == targetKey) {
+                                            captions = synced
+                                            captionStyle = captionStyle.copy(enabled = true)
+                                        }
                                     }
                                 },
                                 onGenerateAiOrSample = {
+                                    val targetKey = currentSplitKey
                                     val clipDur = (endSec - startSec).coerceAtLeast(0.5f)
                                     onGenerateAiOrSampleCaptions(clipDur) { res ->
-                                        captions = res.segments
-                                        aiCaptionNotice = res.notice
-                                        captionStyle = captionStyle.copy(enabled = true)
+                                        if (latestSplitKey == targetKey) {
+                                            captions = res.segments
+                                            aiCaptionNotice = res.notice
+                                            captionStyle = captionStyle.copy(enabled = true)
+                                        }
                                     }
                                 },
                                 onSeekToRelSec = { relSec ->
                                     pendingSyncedPlay = false
+                                    segmentPlayActive = false
                                     exoPlayer.setSeekParameters(SeekParameters.DEFAULT)
                                     val target = (startSec + relSec).coerceIn(0f, activeVideo.durationSec)
-                                    lastSeekAtMs = SystemClock.elapsedRealtime()
+                                    markSeekStarted()
                                     exoPlayer.seekTo((target * 1000f).toLong())
                                     currentTimeSec = target
                                 }
@@ -1736,11 +2012,13 @@ private fun PlaybackTimeChip(
 private fun PlaybackScrubber(
     currentTimeProvider: () -> Float,
     durationSec: Float,
-    onSeek: (Float) -> Unit
+    onSeek: (Float) -> Unit,
+    onSeekFinished: () -> Unit
 ) {
     Slider(
         value = currentTimeProvider().coerceIn(0f, durationSec),
         onValueChange = onSeek,
+        onValueChangeFinished = onSeekFinished,
         valueRange = 0f..durationSec
     )
 }
