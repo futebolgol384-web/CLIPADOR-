@@ -31,14 +31,11 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Subtitles
-import androidx.compose.material.icons.filled.TextFields
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
@@ -118,9 +115,6 @@ fun CaptionEditorSection(
     val previewTypeface = remember(captionStyle.fontId, captionStyle.bold) {
         CaptionRenderer.loadTypeface(context, captionStyle.fontId, captionStyle.bold)
     }
-    var showScriptBox by remember { mutableStateOf(false) }
-    var scriptInput by remember { mutableStateOf("") }
-    var isListening by remember { mutableStateOf(false) }
     var targetSlotIdForMic by remember { mutableStateOf<String?>(null) }
     var pendingAutoTranscribe by remember { mutableStateOf(false) }
     var selectedLanguageTag by remember { mutableStateOf("pt-BR") }
@@ -147,7 +141,7 @@ fun CaptionEditorSection(
 
     fun startSpeechDictation() {
         if (!SpeechRecognizer.isRecognitionAvailable(context)) {
-            micStatusMessage = "Reconhecimento de voz não disponível neste aparelho. Use 'Colar Texto / .SRT'."
+            micStatusMessage = "Reconhecimento de voz não disponível neste aparelho. Edite o texto manualmente abaixo."
             return
         }
         runCatching { activeRecognizer?.destroy() }
@@ -155,21 +149,16 @@ fun CaptionEditorSection(
         activeRecognizer = recognizer
         recognizer.setRecognitionListener(object : RecognitionListener {
             override fun onReadyForSpeech(params: Bundle?) {
-                isListening = true
-                micStatusMessage = "Ouvindo... fale as falas do clipe agora."
+                micStatusMessage = "Ouvindo... fale a fala deste trecho agora."
             }
             override fun onBeginningOfSpeech() {}
             override fun onRmsChanged(rmsdB: Float) {}
             override fun onBufferReceived(buffer: ByteArray?) {}
-            override fun onEndOfSpeech() {
-                isListening = false
-            }
+            override fun onEndOfSpeech() {}
             override fun onError(error: Int) {
-                isListening = false
-                micStatusMessage = "Não foi possível reconhecer a voz (código $error). Tente falar mais perto ou cole o texto."
+                micStatusMessage = "Não foi possível reconhecer a voz (código $error). Você pode digitar o texto abaixo."
             }
             override fun onResults(results: Bundle?) {
-                isListening = false
                 val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                 val text = matches?.firstOrNull()?.trim().orEmpty()
                 val slotId = targetSlotIdForMic
@@ -211,7 +200,7 @@ fun CaptionEditorSection(
         } else if (granted) {
             startSpeechDictation()
         } else {
-            micStatusMessage = "Permissão de microfone negada. Use 'Colar Texto / .SRT' ou digite abaixo."
+            micStatusMessage = "Permissão de microfone negada. Digite o texto manualmente abaixo."
         }
     }
 
@@ -555,6 +544,7 @@ fun CaptionEditorSection(
                 ),
                 modifier = Modifier
                     .fillMaxWidth()
+                    .height(48.dp)
                     .testTag("transcribe_clip_audio_button")
             ) {
                 Icon(Icons.Filled.GraphicEq, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -566,75 +556,6 @@ fun CaptionEditorSection(
                         "Transcrever Áudio do Clipe (Auto)"
                     }
                 )
-            }
-
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                OutlinedButton(
-                    onClick = {
-                        if (isListening) {
-                            runCatching { activeRecognizer?.stopListening() }
-                            isListening = false
-                        } else {
-                            pendingAutoTranscribe = false
-                            targetSlotIdForMic = null
-                            val hasMic = ContextCompat.checkSelfPermission(
-                                context,
-                                Manifest.permission.RECORD_AUDIO
-                            ) == PackageManager.PERMISSION_GRANTED
-                            if (hasMic) {
-                                startSpeechDictation()
-                            } else {
-                                micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                            }
-                        }
-                    },
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                    modifier = Modifier.testTag("dictate_caption_button")
-                ) {
-                    Icon(
-                        imageVector = if (isListening) Icons.Filled.Stop else Icons.Filled.Mic,
-                        contentDescription = null,
-                        tint = if (isListening) VnixCoral else VnixCyan,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(Modifier.width(4.dp))
-                    Text(if (isListening) "Parar Voz" else "Ditar por Voz")
-                }
-
-                OutlinedButton(
-                    onClick = onDetectSpeechSlots,
-                    enabled = !isBusy,
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                    modifier = Modifier.testTag("detect_speech_slots_button")
-                ) {
-                    Icon(Icons.Filled.GraphicEq, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("Só Tempos (Vazio)")
-                }
-
-                OutlinedButton(
-                    onClick = { showScriptBox = !showScriptBox },
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                    modifier = Modifier.testTag("toggle_script_paste_button")
-                ) {
-                    Icon(Icons.Filled.TextFields, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("Colar Texto / .SRT")
-                }
-
-                OutlinedButton(
-                    onClick = onGenerateAiOrSample,
-                    enabled = !isBusy,
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                    modifier = Modifier.testTag("generate_ai_sample_caption_button")
-                ) {
-                    Icon(Icons.Filled.AutoAwesome, contentDescription = null, tint = VnixAmber, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("Testar Estilo")
-                }
             }
 
             if (micStatusMessage != null) {
@@ -659,45 +580,6 @@ fun CaptionEditorSection(
                         style = MaterialTheme.typography.bodySmall,
                         color = VnixAmber
                     )
-                }
-            }
-
-            if (showScriptBox) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(VnixCard)
-                        .border(1.dp, VnixBorder, RoundedCornerShape(10.dp))
-                        .padding(10.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    OutlinedTextField(
-                        value = scriptInput,
-                        onValueChange = { scriptInput = it },
-                        label = { Text("Cole o texto da fala ou conteúdo .SRT") },
-                        placeholder = { Text("Ex.: Olha essa jogada absurda que aconteceu na live...") },
-                        minLines = 2,
-                        maxLines = 5,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("caption_script_input")
-                    )
-                    Button(
-                        onClick = {
-                            if (scriptInput.isNotBlank()) {
-                                onAutoSyncScript(scriptInput)
-                                showScriptBox = false
-                            }
-                        },
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = VnixEmerald,
-                            contentColor = Color(0xFF03140E)
-                        ),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text("Dividir e Sincronizar no Áudio")
-                    }
                 }
             }
 

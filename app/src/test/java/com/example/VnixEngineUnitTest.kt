@@ -253,8 +253,18 @@ class VnixEngineUnitTest {
             maxWordsPerChunk = 3
         )
         assertEquals(3, chunked.size)
-        assertTrue(chunked.first().startSec >= 0.99f)
-        assertTrue(chunked.last().endSec <= 10.01f)
+        assertEquals(1.0f, chunked.first().startSec, 0.01f)
+        assertEquals(9.0f, chunked.last().endSec, 0.01f)
+
+        val tightSingle = CaptionTools.autoChunkTextToSegments(
+            rawText = "Olha isso aqui",
+            clipDurationSec = 5f,
+            speechWindows = listOf(0.5f to 1.8f, 2.2f to 3.4f),
+            maxWordsPerChunk = 4
+        )
+        assertEquals(1, tightSingle.size)
+        assertEquals(0.5f, tightSingle.first().startSec, 0.01f)
+        assertEquals(3.4f, tightSingle.first().endSec, 0.01f)
     }
 
     @Test

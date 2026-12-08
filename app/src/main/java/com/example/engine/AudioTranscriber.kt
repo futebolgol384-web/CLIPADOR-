@@ -49,7 +49,7 @@ object AudioTranscriber {
             return ClipTranscriptionResult(
                 segments = slots,
                 transcribedCount = 0,
-                statusMessage = "Streams (.m3u8/.mpd) não permitem decodificar o áudio localmente. Use 'Ditar por Voz' ou 'Colar Texto / .SRT'.",
+                statusMessage = "Streams (.m3u8/.mpd) não permitem decodificar o áudio localmente. Use o microfone de cada linha ou digite abaixo.",
                 usedPlaceholderSlots = true
             )
         }
@@ -92,7 +92,7 @@ object AudioTranscriber {
             return ClipTranscriptionResult(
                 segments = slots,
                 transcribedCount = 0,
-                statusMessage = "Nenhuma faixa de áudio clara encontrada neste trecho. Você pode ditar por voz ou colar o texto.",
+                statusMessage = "Nenhuma faixa de áudio clara encontrada neste trecho. Você pode usar o microfone de cada linha ou digitar abaixo.",
                 usedPlaceholderSlots = true
             )
         }
@@ -136,15 +136,23 @@ object AudioTranscriber {
             val spoken = outcome.text.trim()
             if (spoken.isNotEmpty()) {
                 transcribedPhraseCount++
-                val winDur = (window.endSec - window.startSec).coerceAtLeast(0.4f)
+                val activeSubWindows = window.fineSpeechWindows.ifEmpty {
+                    listOf(window.startSec to window.endSec)
+                }
+                val windowOrigin = activeSubWindows.first().first
+                val spanDur = (activeSubWindows.last().second - windowOrigin).coerceAtLeast(0.4f)
+                val localSubWindows = activeSubWindows.map { (fs, fe) ->
+                    (fs - windowOrigin).coerceAtLeast(0f) to (fe - windowOrigin).coerceAtLeast(0.15f)
+                }
                 val chunked = CaptionTools.autoChunkTextToSegments(
                     rawText = spoken,
-                    clipDurationSec = winDur,
+                    clipDurationSec = spanDur,
+                    speechWindows = localSubWindows,
                     maxWordsPerChunk = maxWordsPerChunk
                 ).map { seg ->
                     seg.copy(
-                        startSec = (window.startSec + seg.startSec).coerceIn(0f, clipDur),
-                        endSec = (window.startSec + seg.endSec).coerceIn(0f, clipDur)
+                        startSec = (windowOrigin + seg.startSec).coerceIn(0f, clipDur),
+                        endSec = (windowOrigin + seg.endSec).coerceIn(0f, clipDur)
                     )
                 }
                 resultSegments.addAll(chunked)
@@ -172,7 +180,7 @@ object AudioTranscriber {
         return ClipTranscriptionResult(
             segments = slots,
             transcribedCount = 0,
-            statusMessage = "$reason Foram criados ${slots.size} tempos em branco para ditar com o microfone ou colar texto.",
+            statusMessage = "$reason Foram criados ${slots.size} tempos em branco para ditar com o microfone de cada linha ou digitar.",
             usedPlaceholderSlots = true
         )
     }
