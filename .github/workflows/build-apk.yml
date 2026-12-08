@@ -53,5 +53,5 @@ jobs:
           echo "### APK gerado" >> $GITHUB_STEP_SUMMARY
           echo "- Artifact: **VNIX-Clipador-APK**" >> $GITHUB_STEP_SUMMARY
           echo "- Tipo: debug (para testar)" >> $GITHUB_STEP_SUMMARY
-          echo "- Otimizações no código: minify, shrinkResources, resConfigs(pt,en), ABI splits" >> $GITHUB_STEP_SUMMARY
+          echo "- Otimizações no código: minify, shrinkResources, resConfigs(pt,en), APK único universal" >> $GITHUB_STEP_SUMMARY
           echo "- Para release assinado: configure Secrets KEYSTORE + STORE_PASSWORD + KEY_PASSWORD" >> $GITHUB_STEP_SUMMARY

@@ -265,6 +265,25 @@ class VnixEngineUnitTest {
         assertEquals(1, tightSingle.size)
         assertEquals(0.5f, tightSingle.first().startSec, 0.01f)
         assertEquals(3.4f, tightSingle.first().endSec, 0.01f)
+
+        // When background gameplay sits around -28 dB and speech peaks around -14 dB,
+        // computeSpeechContrastDb lifts threshold above gameplay floor instead of staying at -34 dB.
+        val gameAndSpeechDbs = FloatArray(100) { i -> if (i in 45..75) -14f else -28f }
+        val gateDb = CaptionTools.computeSpeechContrastDb(gameAndSpeechDbs, userSilenceDb = -34)
+        assertTrue("Expected gate above -28 dB gameplay floor, got $gateDb", gateDb > -26f && gateDb < -16f)
+
+        // Energy-weighted chunking keeps short phrase snapped to strongest vocal burst rather than spanning pause
+        val profile = FloatArray(70) { idx -> if (idx in 44..67) 0.45f else 0.06f }
+        val snapped = CaptionTools.autoChunkTextToSegments(
+            rawText = "Olha isso",
+            clipDurationSec = 3.5f,
+            speechWindows = listOf(0.0f to 1.2f, 2.2f to 3.4f),
+            maxWordsPerChunk = 4,
+            energyProfile = profile,
+            energyBinSec = 0.05f
+        )
+        assertEquals(1, snapped.size)
+        assertTrue("Expected single short phrase snapped to second louder window, got ${snapped[0].startSec}", snapped[0].startSec >= 2.1f)
     }
 
     @Test

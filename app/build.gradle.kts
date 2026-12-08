@@ -61,13 +61,10 @@ android {
     }
   }
 
-  // APKs menores por arquitetura (recomendado)
+  // Gera apenas 1 APK universal compatível com todas as arquiteturas
   splits {
     abi {
-      isEnable = true
-      reset()
-      include("armeabi-v7a", "arm64-v8a")
-      isUniversalApk = true  // também gera um APK universal
+      isEnable = false
     }
   }
 

@@ -523,7 +523,7 @@ private fun ExportPreviewDialog(
     val lifecycleOwner = LocalLifecycleOwner.current
     val player = remember(export.id) {
         val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(1500, 5000, 280, 450)
+            .setBufferDurationsMs(2500, 8000, 500, 800)
             .build()
         val audioAttributes = AudioAttributes.Builder()
             .setUsage(C.USAGE_MEDIA)

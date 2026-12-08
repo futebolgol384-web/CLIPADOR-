@@ -112,7 +112,9 @@ object CaptionTools {
         rawText: String,
         clipDurationSec: Float,
         speechWindows: List<Pair<Float, Float>> = emptyList(),
-        maxWordsPerChunk: Int = 4
+        maxWordsPerChunk: Int = 4,
+        energyProfile: FloatArray? = null,
+        energyBinSec: Float = 0.05f
     ): List<CaptionSegment> {
         val words = rawText.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
         if (words.isEmpty()) return emptyList()
@@ -122,17 +124,101 @@ object CaptionTools {
         val chunkWordLists = words.chunked(chunkWords)
         val chunks = chunkWordLists.map { it.joinToString(" ") }
 
-        val windows = speechWindows
+        var windows = speechWindows
             .map { (s, e) -> s.coerceIn(0f, safeDur) to e.coerceIn(0f, safeDur) }
             .filter { (s, e) -> e - s >= 0.15f }
             .ifEmpty { listOf(0f to safeDur) }
 
-        val totalSpeechDur = windows.sumOf { (s, e) -> (e - s).toDouble() }.toFloat().coerceAtLeast(0.25f)
         val chunkWeights = chunkWordLists.map { list ->
             list.sumOf { w -> w.length.coerceIn(2, 16) + 2 }.toFloat()
         }
         val totalWeight = chunkWeights.sum().coerceAtLeast(1f)
 
+        if (energyProfile != null && energyProfile.isNotEmpty() && energyBinSec > 0.005f) {
+            if (chunks.size == 1 && windows.size > 1 && words.size <= 4) {
+                val totalSpanDur = windows.sumOf { (s, e) -> (e - s).toDouble() }.toFloat()
+                val maxNaturalSec = max(1.6f, words.size * 0.55f)
+                if (totalSpanDur > maxNaturalSec) {
+                    val bestWindow = windows.maxByOrNull { (ws, we) ->
+                        val b0 = (ws / energyBinSec).toInt().coerceIn(0, energyProfile.lastIndex)
+                        val b1 = ((we - 0.001f) / energyBinSec).toInt().coerceIn(b0, energyProfile.lastIndex)
+                        var sum = 0.0
+                        for (b in b0..b1) sum += energyProfile[b]
+                        sum
+                    }
+                    if (bestWindow != null && (bestWindow.second - bestWindow.first) >= max(0.35f, words.size * 0.20f)) {
+                        windows = listOf(bestWindow)
+                    }
+                }
+            }
+
+            // Build cumulative vocal-energy timeline strictly over active speech bins
+            val activeBins = mutableListOf<Triple<Float, Float, Float>>() // (start, end, energy)
+            for ((ws, we) in windows) {
+                val b0 = (ws / energyBinSec).toInt().coerceIn(0, energyProfile.lastIndex)
+                val b1 = ((we - 0.001f) / energyBinSec).toInt().coerceIn(b0, energyProfile.lastIndex)
+                for (b in b0..b1) {
+                    val bs = max(ws, b * energyBinSec)
+                    val be = minOf(we, (b + 1) * energyBinSec)
+                    if (be > bs + 0.001f) {
+                        val eVal = energyProfile[b].coerceAtLeast(0f)
+                        activeBins.add(Triple(bs, be, eVal * (be - bs)))
+                    }
+                }
+            }
+
+            if (activeBins.isNotEmpty()) {
+                val sortedNonZero = activeBins.map { it.third }.filter { it > 0f }.sorted()
+                val floorEnergy = if (sortedNonZero.isNotEmpty()) {
+                    sortedNonZero[sortedNonZero.size / 2] * 0.25f
+                } else {
+                    1f
+                }
+                val weights = FloatArray(activeBins.size) { i ->
+                    max(activeBins[i].third, floorEnergy)
+                }
+                val totalEnergy = weights.sum().coerceAtLeast(1e-5f)
+
+                fun timeAtFraction(frac: Float): Float {
+                    if (frac <= 0f) return activeBins.first().first
+                    if (frac >= 1f) return activeBins.last().second
+                    val target = frac * totalEnergy
+                    var acc = 0f
+                    for (i in activeBins.indices) {
+                        val w = weights[i]
+                        if (acc + w >= target) {
+                            val local = ((target - acc) / w.coerceAtLeast(1e-6f)).coerceIn(0f, 1f)
+                            val (bs, be, _) = activeBins[i]
+                            return bs + (be - bs) * local
+                        }
+                        acc += w
+                    }
+                    return activeBins.last().second
+                }
+
+                val result = mutableListOf<CaptionSegment>()
+                var cumW = 0f
+                chunks.forEachIndexed { idx, chunkText ->
+                    val startFrac = cumW / totalWeight
+                    cumW += chunkWeights[idx]
+                    val endFrac = (cumW / totalWeight).coerceIn(startFrac, 1f)
+                    val segStart = timeAtFraction(startFrac).coerceIn(0f, (safeDur - 0.15f).coerceAtLeast(0f))
+                    val rawEnd = timeAtFraction(endFrac)
+                    val segEnd = rawEnd.coerceAtLeast((segStart + 0.18f).coerceAtMost(safeDur)).coerceAtMost(safeDur)
+                    result.add(
+                        CaptionSegment(
+                            id = "cap_${UUID.randomUUID().toString().take(8)}",
+                            startSec = segStart,
+                            endSec = segEnd,
+                            text = chunkText
+                        )
+                    )
+                }
+                return result
+            }
+        }
+
+        val totalSpeechDur = windows.sumOf { (s, e) -> (e - s).toDouble() }.toFloat().coerceAtLeast(0.25f)
         val result = mutableListOf<CaptionSegment>()
         var windowIdx = 0
         var windowCursor = windows[0].first
@@ -207,7 +293,9 @@ object CaptionTools {
         val startSec: Float,
         val endSec: Float,
         val pcm16kMonoLe: ByteArray,
-        val fineSpeechWindows: List<Pair<Float, Float>> = emptyList()
+        val fineSpeechWindows: List<Pair<Float, Float>> = emptyList(),
+        val voiceEnergyBins: FloatArray = FloatArray(0),
+        val binDurationSec: Float = 0.05f
     )
 
     data class ExtractedClipAudio(
@@ -301,6 +389,12 @@ object CaptionTools {
             val bufferInfo = MediaCodec.BufferInfo()
             val invSampleRate = 1f / sampleRate
             val stepRatio = 16000.0 / sampleRate.toDouble()
+            // 1-pole vocal bandpass (~280 Hz - 3400 Hz) separates speech from game bass/hiss
+            val hpAlpha = kotlin.math.exp(-2.0 * Math.PI * 280.0 / sampleRate).toFloat()
+            val lpAlpha = (1.0 - kotlin.math.exp(-2.0 * Math.PI * 3400.0 / sampleRate)).toFloat()
+            var hpState = 0f
+            var lpState = 0f
+            var prevRawMono = 0f
             var resamplePhase = 0.0
             var prevMono = 0f
             var alignedLeadingSilence = false
@@ -344,11 +438,15 @@ object CaptionTools {
                                 mono += shortBuf.get(base + c) / 32768f
                             }
                             mono /= ch
+                            val hp = hpAlpha * (hpState + mono - prevRawMono)
+                            hpState = hp
+                            prevRawMono = mono
+                            lpState += lpAlpha * (hp - lpState)
                             val tRel = ptsRelSec + f * invSampleRate
                             if (tRel in 0f..clipDur) {
                                 if (!capturePcm || (f % 4 == 0)) {
                                     val bin = (tRel / binDurationSec).toInt().coerceIn(0, numBins - 1)
-                                    binSumSq[bin] += (mono * mono).toDouble()
+                                    binSumSq[bin] += (lpState * lpState).toDouble()
                                     binCounts[bin]++
                                 }
                                 if (pcmOut != null && pcmOut.size() < maxPcmBytes) {
@@ -391,12 +489,13 @@ object CaptionTools {
             runCatching { extractor.release() }
         }
 
+        val binRms = FloatArray(numBins) { b ->
+            if (binCounts[b] == 0L) 0f
+            else sqrt(binSumSq[b] / binCounts[b]).toFloat()
+        }
         val binDbs = FloatArray(numBins) { b ->
             if (binCounts[b] == 0L) -60f
-            else {
-                val rms = sqrt(binSumSq[b] / binCounts[b]).toFloat().coerceAtLeast(1e-6f)
-                (20f * log10(rms)).coerceIn(-60f, 0f)
-            }
+            else (20f * log10(binRms[b].coerceAtLeast(1e-6f))).coerceIn(-60f, 0f)
         }
         val measuredDbs = FloatArray(binCounts.count { it > 0L }.coerceAtLeast(1))
         var mIdx = 0
@@ -406,7 +505,7 @@ object CaptionTools {
             }
         }
         val effectiveSilenceDb = if (mIdx > 0) {
-            SignalAnalyzer.computeAdaptiveSilenceDb(measuredDbs, silenceDb)
+            computeSpeechContrastDb(measuredDbs, silenceDb)
         } else {
             silenceDb.toFloat()
         }
@@ -420,18 +519,22 @@ object CaptionTools {
 
         val fineWindows = detectWindowsFromBins(
             activeBins = activeBins,
+            binDbs = binDbs,
             binDurationSec = binDurationSec,
             clipDur = clipDur,
             maxGapBins = 3, // 150ms pause closes a speech sub-window cleanly
-            minWindowSec = 0.15f
+            minWindowSec = 0.15f,
+            edgeTrimDropDb = 14f
         )
 
         val windows = detectWindowsFromBins(
             activeBins = activeBins,
+            binDbs = binDbs,
             binDurationSec = binDurationSec,
             clipDur = clipDur,
             maxGapBins = 6, // 300ms pause separates phrase groups
-            minWindowSec = 0.25f
+            minWindowSec = 0.25f,
+            edgeTrimDropDb = 15f
         )
 
         // Short caption display windows (<= 3.2s)
@@ -463,12 +566,19 @@ object CaptionTools {
                             val ce = minOf(fe, pe)
                             if (ce - cs >= 0.15f) cs to ce else null
                         }
+                        val energyOriginSec = subWindowsInPhrase.firstOrNull()?.first ?: ps
+                        val energyEndSec = subWindowsInPhrase.lastOrNull()?.second ?: pe
+                        val eBinStart = (energyOriginSec / binDurationSec).toInt().coerceIn(0, binRms.lastIndex)
+                        val eBinEnd = ((energyEndSec - 0.001f) / binDurationSec).toInt().coerceIn(eBinStart, binRms.lastIndex)
+                        val slicedEnergy = binRms.copyOfRange(eBinStart, eBinEnd + 1)
                         phrasePcm.add(
                             SpeechWindowPcm(
                                 startSec = ps,
                                 endSec = pe,
                                 pcm16kMonoLe = fullPcm.copyOfRange(startByte, endByte),
-                                fineSpeechWindows = subWindowsInPhrase
+                                fineSpeechWindows = subWindowsInPhrase,
+                                voiceEnergyBins = slicedEnergy,
+                                binDurationSec = binDurationSec
                             )
                         )
                     }
@@ -483,14 +593,51 @@ object CaptionTools {
         )
     }
 
+    internal fun computeSpeechContrastDb(voiceBinDbs: FloatArray, userSilenceDb: Int): Float {
+        if (voiceBinDbs.isEmpty()) return userSilenceDb.toFloat()
+        val sorted = voiceBinDbs.sorted()
+        val p20 = sorted[(sorted.size * 0.20f).toInt().coerceIn(0, sorted.lastIndex)]
+        val p85 = sorted[(sorted.size * 0.85f).toInt().coerceIn(0, sorted.lastIndex)]
+        val p95 = sorted[(sorted.size * 0.95f).toInt().coerceIn(0, sorted.lastIndex)]
+        val span = p85 - p20
+        val userDb = userSilenceDb.toFloat()
+        if (span >= 6.0f && p95 > -50f && p20 > userDb - 4f) {
+            // Game/music background floor sits near or above userDb: lift gate above background noise
+            return minOf(p85 - 4.5f, p20 + span * 0.34f).coerceIn(-56f, -12f)
+        }
+        return SignalAnalyzer.computeAdaptiveSilenceDb(voiceBinDbs, userSilenceDb)
+    }
+
     private fun detectWindowsFromBins(
         activeBins: BooleanArray,
+        binDbs: FloatArray,
         binDurationSec: Float,
         clipDur: Float,
         maxGapBins: Int,
-        minWindowSec: Float
+        minWindowSec: Float,
+        edgeTrimDropDb: Float
     ): List<Pair<Float, Float>> {
         val windows = mutableListOf<Pair<Float, Float>>()
+
+        fun emitTrimmed(startBin: Int, endBin: Int) {
+            if (endBin < startBin) return
+            var peakDb = -60f
+            for (b in startBin..endBin) {
+                if (binDbs[b] > peakDb) peakDb = binDbs[b]
+            }
+            val edgeFloor = peakDb - edgeTrimDropDb
+            var ts = startBin
+            var te = endBin
+            val minBins = ceil((minWindowSec / binDurationSec).toDouble()).toInt().coerceAtLeast(1)
+            while (ts < te && (te - ts + 1) > minBins && binDbs[ts] < edgeFloor) ts++
+            while (te > ts && (te - ts + 1) > minBins && binDbs[te] < edgeFloor) te--
+            val segStart = ts * binDurationSec
+            val segEnd = ((te + 1) * binDurationSec).coerceAtMost(clipDur)
+            if (segEnd - segStart >= minWindowSec) {
+                windows.add(segStart to segEnd)
+            }
+        }
+
         var segStartBin = -1
         var lastActiveBin = -1
         var gapBins = 0
@@ -502,11 +649,7 @@ object CaptionTools {
             } else if (segStartBin >= 0) {
                 gapBins++
                 if (gapBins >= maxGapBins) {
-                    val segStart = segStartBin * binDurationSec
-                    val segEnd = ((lastActiveBin + 1) * binDurationSec).coerceAtMost(clipDur)
-                    if (segEnd - segStart >= minWindowSec) {
-                        windows.add(segStart to segEnd)
-                    }
+                    emitTrimmed(segStartBin, lastActiveBin)
                     segStartBin = -1
                     lastActiveBin = -1
                     gapBins = 0
@@ -514,18 +657,14 @@ object CaptionTools {
             }
         }
         if (segStartBin >= 0 && lastActiveBin >= segStartBin) {
-            val segStart = segStartBin * binDurationSec
-            val segEnd = ((lastActiveBin + 1) * binDurationSec).coerceAtMost(clipDur)
-            if (segEnd - segStart >= minWindowSec) {
-                windows.add(segStart to segEnd)
-            }
+            emitTrimmed(segStartBin, lastActiveBin)
         }
         return windows
     }
 
     /**
-     * Merges nearby speech windows into 1.5s–6.5s chunks so SpeechRecognizer receives full natural phrases
-     * with minimal 100ms acoustic padding around speech edges.
+     * Merges nearby speech windows into 1.5s–4.8s chunks so SpeechRecognizer receives natural phrases
+     * without bridging across long pauses that cause early/predictive caption placement.
      */
     internal fun buildAsrPhraseRanges(
         rawWindows: List<Pair<Float, Float>>,
@@ -536,9 +675,9 @@ object CaptionTools {
         }
         val merged = mutableListOf<Pair<Float, Float>>()
         for ((ws, we) in base) {
-            val s = (ws - 0.10f).coerceAtLeast(0f)
-            val e = (we + 0.10f).coerceAtMost(clipDur)
-            if (merged.isNotEmpty() && s - merged.last().second <= 0.45f && (e - merged.last().first) <= 6.5f) {
+            val s = (ws - 0.08f).coerceAtLeast(0f)
+            val e = (we + 0.08f).coerceAtMost(clipDur)
+            if (merged.isNotEmpty() && s - merged.last().second <= 0.20f && (e - merged.last().first) <= 4.8f) {
                 merged[merged.lastIndex] = merged.last().first to e
             } else {
                 merged.add(s to e)
@@ -547,10 +686,10 @@ object CaptionTools {
         val finalRanges = mutableListOf<Pair<Float, Float>>()
         for ((s, e) in merged) {
             val len = e - s
-            if (len <= 6.5f) {
+            if (len <= 4.8f) {
                 finalRanges.add(s to e)
             } else {
-                val parts = ceil((len / 5.5f).toDouble()).toInt().coerceAtLeast(2)
+                val parts = ceil((len / 4.2f).toDouble()).toInt().coerceAtLeast(2)
                 val step = len / parts
                 for (i in 0 until parts) {
                     finalRanges.add((s + i * step) to (s + (i + 1) * step))

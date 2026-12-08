@@ -114,6 +114,7 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.SeekParameters
 import com.example.engine.CaptionAiResult
@@ -296,28 +297,35 @@ fun EditorScreen(
     var segmentSeekLockUntilMs by remember { mutableLongStateOf(0L) }
     var pendingSyncedPlay by remember { mutableStateOf(false) }
     var seekRevision by remember { mutableIntStateOf(0) }
-    var surfaceFrameSeq by remember { mutableIntStateOf(0) }
-    var targetSurfaceFrameSeq by remember { mutableIntStateOf(0) }
+    var seekStartedAtMs by remember { mutableLongStateOf(0L) }
+    var seekCodecReady by remember { mutableStateOf(false) }
+    var postSeekFrames by remember { mutableIntStateOf(0) }
     var seekInFlight by remember { mutableStateOf(false) }
     var skipNextAutoSeekOnSave by remember { mutableStateOf(false) }
 
     val markSeekStarted: () -> Unit = {
-        targetSurfaceFrameSeq = surfaceFrameSeq + 1
+        val nowMs = SystemClock.elapsedRealtime()
+        seekStartedAtMs = nowMs
+        lastSeekAtMs = nowMs
+        seekCodecReady = false
+        postSeekFrames = 0
         seekInFlight = true
-        lastSeekAtMs = SystemClock.elapsedRealtime()
     }
 
     val lifecycleOwner = LocalLifecycleOwner.current
     val isLiteMode = uiState.settings.liteMode
     val exoPlayer = remember(context) {
         val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(3000, 12000, 500, 1000)
+            .setBufferDurationsMs(5000, 20000, 1000, 1500)
             .build()
+        val renderersFactory = DefaultRenderersFactory(context)
+            .setEnableDecoderFallback(true)
+            .setAllowedVideoJoiningTimeMs(150L)
         val audioAttributes = AudioAttributes.Builder()
             .setUsage(C.USAGE_MEDIA)
             .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
             .build()
-        ExoPlayer.Builder(context)
+        ExoPlayer.Builder(context, renderersFactory)
             .setLoadControl(loadControl)
             .setAudioAttributes(audioAttributes, true)
             .setHandleAudioBecomingNoisy(true)
@@ -353,9 +361,14 @@ fun EditorScreen(
     val glRenderer = remember(exoPlayer) {
         SplitPreviewGlRenderer {
             hasRenderedFirstFrame = true
-            surfaceFrameSeq++
-            if (seekInFlight && surfaceFrameSeq >= targetSurfaceFrameSeq) {
-                seekInFlight = false
+            if (seekInFlight) {
+                val elapsed = SystemClock.elapsedRealtime() - seekStartedAtMs
+                if (elapsed >= 35L) {
+                    postSeekFrames++
+                    if (seekCodecReady && exoPlayer.playbackState == Player.STATE_READY) {
+                        seekInFlight = false
+                    }
+                }
             }
         }
     }
@@ -392,9 +405,14 @@ fun EditorScreen(
                 override fun onSurfaceTextureUpdated(surface: SurfaceTexture) {
                     if (!glRenderer.isAvailable) {
                         hasRenderedFirstFrame = true
-                        surfaceFrameSeq++
-                        if (seekInFlight && surfaceFrameSeq >= targetSurfaceFrameSeq) {
-                            seekInFlight = false
+                        if (seekInFlight) {
+                            val elapsed = SystemClock.elapsedRealtime() - seekStartedAtMs
+                            if (elapsed >= 35L) {
+                                postSeekFrames++
+                                if (seekCodecReady && exoPlayer.playbackState == Player.STATE_READY) {
+                                    seekInFlight = false
+                                }
+                            }
                         }
                     }
                 }
@@ -447,10 +465,27 @@ fun EditorScreen(
                 }
             }
 
+            override fun onPositionDiscontinuity(
+                oldPosition: Player.PositionInfo,
+                newPosition: Player.PositionInfo,
+                reason: Int
+            ) {
+                if (reason == Player.DISCONTINUITY_REASON_SEEK) {
+                    postSeekFrames = 0
+                    seekCodecReady = exoPlayer.playbackState == Player.STATE_READY
+                }
+            }
+
             override fun onPlaybackStateChanged(playbackState: Int) {
                 isBuffering = playbackState == Player.STATE_BUFFERING
                 if (playbackState == Player.STATE_READY) {
                     playerError = null
+                    seekCodecReady = true
+                    if (seekInFlight && postSeekFrames >= 1 && (SystemClock.elapsedRealtime() - seekStartedAtMs) >= 35L) {
+                        seekInFlight = false
+                    }
+                } else if (playbackState == Player.STATE_BUFFERING) {
+                    seekCodecReady = false
                 } else if (playbackState == Player.STATE_ENDED) {
                     seekInFlight = false
                 }
@@ -458,8 +493,7 @@ fun EditorScreen(
 
             override fun onRenderedFirstFrame() {
                 hasRenderedFirstFrame = true
-                surfaceFrameSeq++
-                if (seekInFlight && surfaceFrameSeq >= targetSurfaceFrameSeq) {
+                if (seekInFlight && seekCodecReady && (SystemClock.elapsedRealtime() - seekStartedAtMs) >= 35L) {
                     seekInFlight = false
                 }
                 playerError = null
@@ -494,10 +528,11 @@ fun EditorScreen(
 
     LaunchedEffect(pendingSyncedPlay, seekRevision) {
         if (pendingSyncedPlay) {
-            val deadlineMs = SystemClock.elapsedRealtime() + 1400L
-            delay(25L)
+            val deadlineMs = SystemClock.elapsedRealtime() + 1800L
+            delay(35L)
             while (pendingSyncedPlay && SystemClock.elapsedRealtime() < deadlineMs) {
                 val ready = !seekInFlight &&
+                    seekCodecReady &&
                     exoPlayer.playbackState == Player.STATE_READY &&
                     hasRenderedFirstFrame
                 if (ready) break
@@ -543,11 +578,11 @@ fun EditorScreen(
                 } else {
                     exoPlayer.setVideoTextureView(mainTextureView)
                 }
+                val initialPosMs = (startSec * 1000f).toLong().coerceAtLeast(0L)
                 exoPlayer.setSeekParameters(SeekParameters.DEFAULT)
-                exoPlayer.setMediaItem(MediaProbe.buildMediaItem(uri))
+                exoPlayer.setMediaItem(MediaProbe.buildMediaItem(uri), initialPosMs)
                 markSeekStarted()
                 exoPlayer.prepare()
-                exoPlayer.seekTo((startSec * 1000f).toLong())
                 lastPreparedUri = activeVideo.uriString
                 currentTimeSec = startSec
             }

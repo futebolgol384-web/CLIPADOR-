@@ -148,7 +148,9 @@ object AudioTranscriber {
                     rawText = spoken,
                     clipDurationSec = spanDur,
                     speechWindows = localSubWindows,
-                    maxWordsPerChunk = maxWordsPerChunk
+                    maxWordsPerChunk = maxWordsPerChunk,
+                    energyProfile = window.voiceEnergyBins,
+                    energyBinSec = window.binDurationSec
                 ).map { seg ->
                     seg.copy(
                         startSec = (windowOrigin + seg.startSec).coerceIn(0f, clipDur),
