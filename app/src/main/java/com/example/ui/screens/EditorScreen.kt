@@ -1,6 +1,5 @@
 package com.example.ui.screens
 
-import android.graphics.Bitmap
 import android.graphics.SurfaceTexture
 import android.graphics.Typeface
 import android.net.Uri
@@ -72,6 +71,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -87,8 +87,6 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
@@ -104,8 +102,6 @@ import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.rememberTextMeasurer
-import androidx.compose.ui.unit.IntOffset
-import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -125,6 +121,7 @@ import com.example.engine.ClipTranscriptionResult
 import com.example.media.ActiveCaptionState
 import com.example.media.CaptionRenderer
 import com.example.media.MediaProbe
+import com.example.media.SplitPreviewGlRenderer
 import com.example.model.CaptionSegment
 import com.example.model.CaptionStyle
 import com.example.model.CaptionStyleHelper
@@ -353,57 +350,80 @@ fun EditorScreen(
         }
     }
 
-    val previewBufferBitmap = remember(isLiteMode, safeVideoWidth, safeVideoHeight) {
-        val maxDim = if (isLiteMode) 240 else 320
-        val (w, h) = if (videoAspect >= 1f) {
-            maxDim to (maxDim / videoAspect).roundToInt().coerceAtLeast(64)
-        } else {
-            (maxDim * videoAspect).roundToInt().coerceAtLeast(64) to maxDim
+    val glRenderer = remember(exoPlayer) {
+        SplitPreviewGlRenderer {
+            hasRenderedFirstFrame = true
+            surfaceFrameSeq++
+            if (seekInFlight && surfaceFrameSeq >= targetSurfaceFrameSeq) {
+                seekInFlight = false
+            }
         }
-        Bitmap.createBitmap(w, h, Bitmap.Config.RGB_565)
     }
-    val previewImageBitmap = remember(previewBufferBitmap) {
-        previewBufferBitmap.asImageBitmap()
-    }
-    val latestPreviewBufferBitmap by rememberUpdatedState(previewBufferBitmap)
+
     val latestActiveVideo by rememberUpdatedState(activeVideo)
     val latestStartSec by rememberUpdatedState(startSec)
     val latestEndSec by rememberUpdatedState(endSec)
     val latestLoopSegment by rememberUpdatedState(loopSegment)
     val latestPlayerError by rememberUpdatedState(playerError)
-    var previewTick by remember { mutableIntStateOf(0) }
-    var pendingCaptureCount by remember { mutableIntStateOf(0) }
 
-    val textureView = remember(context, exoPlayer) {
+    val mainTextureView = remember(context, exoPlayer, glRenderer) {
         TextureView(context).apply {
             surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                 override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
-                    exoPlayer.setVideoTextureView(this@apply)
-                    pendingCaptureCount = 2
+                    if (glRenderer.isAvailable) {
+                        glRenderer.setMainSurface(surface, width, height)
+                    } else {
+                        exoPlayer.setVideoTextureView(this@apply)
+                    }
                 }
                 override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) {
-                    pendingCaptureCount = 2
+                    if (glRenderer.isAvailable) {
+                        glRenderer.updateMainSurfaceSize(surface, width, height)
+                    }
                 }
                 override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
+                    if (glRenderer.isAvailable) {
+                        glRenderer.clearMainSurface(surface)
+                    }
                     hasRenderedFirstFrame = false
                     seekInFlight = false
-                    pendingCaptureCount = 0
                     return true
                 }
                 override fun onSurfaceTextureUpdated(surface: SurfaceTexture) {
-                    hasRenderedFirstFrame = true
-                    surfaceFrameSeq++
-                    if (seekInFlight && surfaceFrameSeq >= targetSurfaceFrameSeq) {
-                        seekInFlight = false
-                        pendingCaptureCount = maxOf(pendingCaptureCount, 1)
+                    if (!glRenderer.isAvailable) {
+                        hasRenderedFirstFrame = true
+                        surfaceFrameSeq++
+                        if (seekInFlight && surfaceFrameSeq >= targetSurfaceFrameSeq) {
+                            seekInFlight = false
+                        }
                     }
                 }
             }
         }
     }
 
-    DisposableEffect(previewBufferBitmap) {
-        onDispose { previewBufferBitmap.recycle() }
+    val previewTextureView = remember(context, glRenderer) {
+        TextureView(context).apply {
+            surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
+                    if (glRenderer.isAvailable) {
+                        glRenderer.setPreviewSurface(surface, width, height)
+                    }
+                }
+                override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) {
+                    if (glRenderer.isAvailable) {
+                        glRenderer.updatePreviewSurfaceSize(surface, width, height)
+                    }
+                }
+                override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
+                    if (glRenderer.isAvailable) {
+                        glRenderer.clearPreviewSurface(surface)
+                    }
+                    return true
+                }
+                override fun onSurfaceTextureUpdated(surface: SurfaceTexture) = Unit
+            }
+        }
     }
 
     DisposableEffect(lifecycleOwner, exoPlayer) {
@@ -418,25 +438,12 @@ fun EditorScreen(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    DisposableEffect(exoPlayer) {
-        val captureNow = {
-            val bmp = latestPreviewBufferBitmap
-            if (!exoPlayer.isPlaying && !pendingSyncedPlay && !seekInFlight &&
-                textureView.isAvailable && textureView.width > 0 && textureView.height > 0 && !bmp.isRecycled
-            ) {
-                runCatching {
-                    textureView.getBitmap(bmp)
-                    previewTick++
-                }
-            }
-        }
+    DisposableEffect(exoPlayer, glRenderer) {
         val listener = object : Player.Listener {
             override fun onIsPlayingChanged(playing: Boolean) {
                 isPlaying = playing
                 if (playing) {
-                    playWarmupUntilMs = SystemClock.elapsedRealtime() + 650L
-                } else if (hasRenderedFirstFrame && !seekInFlight) {
-                    pendingCaptureCount = maxOf(pendingCaptureCount, 2)
+                    playWarmupUntilMs = SystemClock.elapsedRealtime() + 450L
                 }
             }
 
@@ -444,10 +451,6 @@ fun EditorScreen(
                 isBuffering = playbackState == Player.STATE_BUFFERING
                 if (playbackState == Player.STATE_READY) {
                     playerError = null
-                    pendingCaptureCount = maxOf(pendingCaptureCount, 2)
-                    if (!exoPlayer.isPlaying && !pendingSyncedPlay && !seekInFlight) {
-                        textureView.post { captureNow() }
-                    }
                 } else if (playbackState == Player.STATE_ENDED) {
                     seekInFlight = false
                 }
@@ -460,10 +463,6 @@ fun EditorScreen(
                     seekInFlight = false
                 }
                 playerError = null
-                pendingCaptureCount = maxOf(pendingCaptureCount, 2)
-                if (!exoPlayer.isPlaying && !pendingSyncedPlay && !seekInFlight) {
-                    textureView.post { captureNow() }
-                }
             }
 
             override fun onPlayerError(error: PlaybackException) {
@@ -476,10 +475,19 @@ fun EditorScreen(
             }
         }
         exoPlayer.addListener(listener)
-        exoPlayer.setVideoTextureView(textureView)
+        if (glRenderer.isAvailable) {
+            exoPlayer.setVideoSurface(glRenderer.inputSurface)
+        } else {
+            exoPlayer.setVideoTextureView(mainTextureView)
+        }
         onDispose {
             exoPlayer.removeListener(listener)
-            exoPlayer.clearVideoTextureView(textureView)
+            if (glRenderer.isAvailable) {
+                exoPlayer.clearVideoSurface(glRenderer.inputSurface)
+            } else {
+                exoPlayer.clearVideoTextureView(mainTextureView)
+            }
+            glRenderer.release()
             exoPlayer.release()
         }
     }
@@ -498,7 +506,7 @@ fun EditorScreen(
             seekInFlight = false
             if (pendingSyncedPlay && playerError == null && exoPlayer.playbackState != Player.STATE_IDLE) {
                 val nowMs = SystemClock.elapsedRealtime()
-                playWarmupUntilMs = nowMs + 650L
+                playWarmupUntilMs = nowMs + 450L
                 segmentSeekLockUntilMs = maxOf(segmentSeekLockUntilMs, nowMs + 350L)
                 pendingSyncedPlay = false
                 exoPlayer.play()
@@ -523,24 +531,34 @@ fun EditorScreen(
             if (!readable) {
                 isBuffering = false
                 lastPreparedUri = null
+                if (glRenderer.isAvailable) {
+                    glRenderer.clearDecodedFrameFlag()
+                }
                 exoPlayer.clearMediaItems()
                 playerError = "O acesso a este vídeo expirou ao reiniciar o app. Reimporte o vídeo na aba Importar."
             } else {
-                exoPlayer.setVideoTextureView(textureView)
+                if (glRenderer.isAvailable) {
+                    glRenderer.clearDecodedFrameFlag()
+                    exoPlayer.setVideoSurface(glRenderer.inputSurface)
+                } else {
+                    exoPlayer.setVideoTextureView(mainTextureView)
+                }
                 exoPlayer.setSeekParameters(SeekParameters.DEFAULT)
                 exoPlayer.setMediaItem(MediaProbe.buildMediaItem(uri))
-                exoPlayer.prepare()
                 markSeekStarted()
+                exoPlayer.prepare()
                 exoPlayer.seekTo((startSec * 1000f).toLong())
                 lastPreparedUri = activeVideo.uriString
                 currentTimeSec = startSec
-                pendingCaptureCount = 2
             }
         } else {
             playerError = null
             hasRenderedFirstFrame = false
             isBuffering = false
             lastPreparedUri = null
+            if (glRenderer.isAvailable) {
+                glRenderer.clearDecodedFrameFlag()
+            }
             exoPlayer.clearMediaItems()
         }
     }
@@ -560,17 +578,13 @@ fun EditorScreen(
                     exoPlayer.setSeekParameters(SeekParameters.DEFAULT)
                     markSeekStarted()
                     exoPlayer.seekTo(targetMs)
-                    pendingCaptureCount = 2
                 }
                 currentTimeSec = activeClip.startSec
             }
         }
     }
 
-    LaunchedEffect(exoPlayer, previewBufferBitmap, isLiteMode) {
-        var lastPosMs = -1L
-        var lastCaptureMs = 0L
-        val captureMinIntervalMs = if (isLiteMode) 500L else 360L
+    LaunchedEffect(exoPlayer) {
         while (true) {
             val vid = latestActiveVideo
             if (vid != null && latestPlayerError == null) {
@@ -578,7 +592,7 @@ fun EditorScreen(
                 val nowMs = SystemClock.elapsedRealtime()
                 val posMs = exoPlayer.currentPosition.coerceAtLeast(0L)
                 val posSec = (posMs / 1000f).coerceIn(0f, safeDurSec)
-                if (!pendingSyncedPlay && kotlin.math.abs(currentTimeSec - posSec) > 0.02f) {
+                if (!pendingSyncedPlay && kotlin.math.abs(currentTimeSec - posSec) > 0.015f) {
                     currentTimeSec = posSec
                 }
                 if (segmentPlayActive && !pendingSyncedPlay && !seekInFlight && nowMs >= segmentSeekLockUntilMs && posSec >= latestEndSec) {
@@ -589,29 +603,8 @@ fun EditorScreen(
                         segmentPlayActive = false
                     }
                 }
-                if (posMs != lastPosMs) {
-                    lastPosMs = posMs
-                    if (hasRenderedFirstFrame && !isPlaying && !seekInFlight) {
-                        pendingCaptureCount = maxOf(pendingCaptureCount, 2)
-                    }
-                }
-                val isReadyOrFrame = hasRenderedFirstFrame && !seekInFlight && exoPlayer.playbackState == Player.STATE_READY
-                val pastWarmup = nowMs >= lastSeekAtMs + 200L && (!isPlaying || nowMs >= playWarmupUntilMs)
-                val captureDue = if (isPlaying) {
-                    !pendingSyncedPlay && pastWarmup && (nowMs - lastCaptureMs >= captureMinIntervalMs)
-                } else {
-                    !pendingSyncedPlay && nowMs >= lastSeekAtMs + 120L && pendingCaptureCount > 0
-                }
-                if (isReadyOrFrame && captureDue && textureView.isAvailable && textureView.width > 0 && textureView.height > 0 && !previewBufferBitmap.isRecycled) {
-                    runCatching {
-                        textureView.getBitmap(previewBufferBitmap)
-                        lastCaptureMs = nowMs
-                        if (pendingCaptureCount > 0) pendingCaptureCount--
-                        previewTick++
-                    }
-                }
             }
-            delay(if (isPlaying) 90L else 170L)
+            delay(if (isPlaying) 45L else 140L)
         }
     }
 
@@ -778,6 +771,9 @@ fun EditorScreen(
             }
         } else {
             val clampedSplit = SplitLayoutHelper.clampLayout(splitLayout)
+            SideEffect {
+                glRenderer.updateLayout(clampedSplit, safeVideoWidth, safeVideoHeight)
+            }
 
             val saveArgs: () -> Unit = {
                 if (activeClip == null) {
@@ -933,7 +929,7 @@ fun EditorScreen(
                             contentAlignment = Alignment.Center
                         ) {
                             AndroidView(
-                                factory = { textureView },
+                                factory = { mainTextureView },
                                 modifier = Modifier.fillMaxSize()
                             )
                             Canvas(
@@ -1016,7 +1012,6 @@ fun EditorScreen(
                                 exoPlayer.setSeekParameters(SeekParameters.DEFAULT)
                                 markSeekStarted()
                                 exoPlayer.seekTo((currentTimeSec * 1000f).toLong())
-                                pendingCaptureCount = 2
                             }
                         )
 
@@ -1607,14 +1602,8 @@ fun EditorScreen(
                                 color = VnixCyan
                             )
                             SplitPortraitPreviewCanvas(
-                                previewTickProvider = { previewTick },
-                                previewImageBitmap = previewImageBitmap,
-                                previewBufferWidth = previewBufferBitmap.width,
-                                previewBufferHeight = previewBufferBitmap.height,
-                                isTextureAvailableProvider = { textureView.isAvailable && hasRenderedFirstFrame },
+                                previewTextureView = previewTextureView,
                                 clampedSplit = clampedSplit,
-                                videoWidth = safeVideoWidth,
-                                videoHeight = safeVideoHeight,
                                 relTimeProvider = { (currentTimeSec - startSec).coerceAtLeast(0f) },
                                 isPlaying = isPlaying,
                                 captions = captions,
@@ -1883,115 +1872,76 @@ private fun DrawScope.drawSplitOverlayBox(
 
 @Composable
 private fun SplitPortraitPreviewCanvas(
-    previewTickProvider: () -> Int,
-    previewImageBitmap: ImageBitmap,
-    previewBufferWidth: Int,
-    previewBufferHeight: Int,
-    isTextureAvailableProvider: () -> Boolean,
+    previewTextureView: TextureView,
     clampedSplit: SplitLayout,
-    videoWidth: Int,
-    videoHeight: Int,
     relTimeProvider: () -> Float,
     isPlaying: Boolean,
     captions: List<CaptionSegment>,
     captionStyle: CaptionStyle,
     captionTypeface: Typeface
 ) {
-    Canvas(
+    Box(
         modifier = Modifier
-            .width(198.dp)
-            .height(352.dp)
+            .width(216.dp)
+            .height(384.dp)
             .clip(RoundedCornerShape(14.dp))
             .background(Color(0xFF030509))
             .border(2.dp, VnixPrimary, RoundedCornerShape(14.dp))
             .testTag("split_live_preview_canvas")
     ) {
-        val tick = previewTickProvider()
-        val outWInt = size.width.roundToInt().coerceAtLeast(1)
-        val outHInt = size.height.roundToInt().coerceAtLeast(2)
-        val splitY = (size.height * clampedSplit.faceRatio)
-            .roundToInt()
-            .coerceIn(1, outHInt - 1)
-
-        if (tick > 0 && isTextureAvailableProvider()) {
-            val fRect = SplitLayoutHelper.effectiveFaceSampleRect(
-                clampedSplit,
-                videoWidth,
-                videoHeight
-            )
-            val gRect = SplitLayoutHelper.effectiveGameSampleRect(
-                clampedSplit,
-                videoWidth,
-                videoHeight
-            )
-
-            val fx = (fRect.left * previewBufferWidth).roundToInt().coerceIn(0, previewBufferWidth - 1)
-            val fy = (fRect.top * previewBufferHeight).roundToInt().coerceIn(0, previewBufferHeight - 1)
-            val fw = (fRect.width * previewBufferWidth).roundToInt().coerceIn(1, previewBufferWidth - fx)
-            val fh = (fRect.height * previewBufferHeight).roundToInt().coerceIn(1, previewBufferHeight - fy)
-            drawImage(
-                image = previewImageBitmap,
-                srcOffset = IntOffset(fx, fy),
-                srcSize = IntSize(fw, fh),
-                dstOffset = IntOffset.Zero,
-                dstSize = IntSize(outWInt, splitY)
-            )
-
-            val gx = (gRect.left * previewBufferWidth).roundToInt().coerceIn(0, previewBufferWidth - 1)
-            val gy = (gRect.top * previewBufferHeight).roundToInt().coerceIn(0, previewBufferHeight - 1)
-            val gw = (gRect.width * previewBufferWidth).roundToInt().coerceIn(1, previewBufferWidth - gx)
-            val gh = (gRect.height * previewBufferHeight).roundToInt().coerceIn(1, previewBufferHeight - gy)
-            drawImage(
-                image = previewImageBitmap,
-                srcOffset = IntOffset(gx, gy),
-                srcSize = IntSize(gw, gh),
-                dstOffset = IntOffset(0, splitY),
-                dstSize = IntSize(outWInt, outHInt - splitY)
-            )
-        }
-
-        drawLine(
-            color = Color.White.copy(alpha = 0.55f),
-            start = Offset(0f, splitY.toFloat()),
-            end = Offset(size.width, splitY.toFloat()),
-            strokeWidth = 2f
+        AndroidView(
+            factory = { previewTextureView },
+            modifier = Modifier.fillMaxSize()
         )
-        drawRect(
-            color = VnixPrimary.copy(alpha = 0.35f),
-            topLeft = Offset(0f, 0f),
-            size = Size(size.width, splitY.toFloat()),
-            style = Stroke(width = 2f)
-        )
-        drawRect(
-            color = VnixEmerald.copy(alpha = 0.35f),
-            topLeft = Offset(0f, splitY.toFloat()),
-            size = Size(size.width, size.height - splitY.toFloat()),
-            style = Stroke(width = 2f)
-        )
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val outHInt = size.height.roundToInt().coerceAtLeast(2)
+            val splitY = (size.height * clampedSplit.faceRatio)
+                .roundToInt()
+                .coerceIn(1, outHInt - 1)
 
-        val resolvedCapState = CaptionRenderer.resolvePreviewState(captions, relTimeProvider(), captionStyle, isPlaying)
-            ?: if (captionStyle.enabled && !isPlaying && captions.none { it.text.isNotBlank() }) {
-                val safeStyle = CaptionStyleHelper.clampStyle(captionStyle)
-                val sample = if (safeStyle.uppercase) "EXEMPLO DE LEGENDA" else "Exemplo de legenda"
-                ActiveCaptionState(
-                    segmentIndex = 0,
-                    segment = CaptionSegment("preview", 0f, 2f, "Exemplo de legenda"),
-                    words = sample.split(" "),
-                    activeWordIndex = if (safeStyle.karaokeHighlight) 1 else -1
-                )
-            } else {
-                null
-            }
-        if (resolvedCapState != null) {
-            drawIntoCanvas { canvas ->
-                CaptionRenderer.drawCaptionOnCanvas(
-                    canvas = canvas.nativeCanvas,
-                    widthPx = size.width.roundToInt(),
-                    heightPx = size.height.roundToInt(),
-                    state = resolvedCapState,
-                    rawStyle = captionStyle,
-                    typeface = captionTypeface
-                )
+            drawLine(
+                color = Color.White.copy(alpha = 0.55f),
+                start = Offset(0f, splitY.toFloat()),
+                end = Offset(size.width, splitY.toFloat()),
+                strokeWidth = 2f
+            )
+            drawRect(
+                color = VnixPrimary.copy(alpha = 0.35f),
+                topLeft = Offset(0f, 0f),
+                size = Size(size.width, splitY.toFloat()),
+                style = Stroke(width = 2f)
+            )
+            drawRect(
+                color = VnixEmerald.copy(alpha = 0.35f),
+                topLeft = Offset(0f, splitY.toFloat()),
+                size = Size(size.width, size.height - splitY.toFloat()),
+                style = Stroke(width = 2f)
+            )
+
+            val resolvedCapState = CaptionRenderer.resolvePreviewState(captions, relTimeProvider(), captionStyle, isPlaying)
+                ?: if (captionStyle.enabled && !isPlaying && captions.none { it.text.isNotBlank() }) {
+                    val safeStyle = CaptionStyleHelper.clampStyle(captionStyle)
+                    val sample = if (safeStyle.uppercase) "EXEMPLO DE LEGENDA" else "Exemplo de legenda"
+                    ActiveCaptionState(
+                        segmentIndex = 0,
+                        segment = CaptionSegment("preview", 0f, 2f, "Exemplo de legenda"),
+                        words = sample.split(" "),
+                        activeWordIndex = if (safeStyle.karaokeHighlight) 1 else -1
+                    )
+                } else {
+                    null
+                }
+            if (resolvedCapState != null) {
+                drawIntoCanvas { canvas ->
+                    CaptionRenderer.drawCaptionOnCanvas(
+                        canvas = canvas.nativeCanvas,
+                        widthPx = size.width.roundToInt(),
+                        heightPx = size.height.roundToInt(),
+                        state = resolvedCapState,
+                        rawStyle = captionStyle,
+                        typeface = captionTypeface
+                    )
+                }
             }
         }
     }
