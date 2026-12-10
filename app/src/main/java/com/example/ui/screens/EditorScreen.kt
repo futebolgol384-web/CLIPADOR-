@@ -639,7 +639,7 @@ fun EditorScreen(
                     }
                 }
             }
-            delay(if (isPlaying) 45L else 140L)
+            delay(if (isPlaying) 24L else 140L)
         }
     }
 

@@ -284,6 +284,29 @@ class VnixEngineUnitTest {
         )
         assertEquals(1, snapped.size)
         assertTrue("Expected single short phrase snapped to second louder window, got ${snapped[0].startSec}", snapped[0].startSec >= 2.1f)
+
+        // Shout peaks (-3 dB) mixed with normal speech (-20 dB) and background (-32 dB) must keep normal speech above gate
+        val shoutClipDbs = FloatArray(100) { i ->
+            when {
+                i in 65..72 -> -3f
+                i in 20..64 -> -20f
+                else -> -32f
+            }
+        }
+        val shoutGate = CaptionTools.computeSpeechContrastDb(shoutClipDbs, userSilenceDb = -34)
+        assertTrue("Gate $shoutGate should preserve normal -20 dB speech", shoutGate <= -21f)
+
+        // Long continuous phrase splits at the quietest vocal dip inside [30%..70%]
+        val dipBins = FloatArray(200) { i -> if (i in 88..94) -30f else -14f } // dip at ~4.55s
+        val specs = CaptionTools.buildAsrPhraseSpecs(
+            rawWindows = listOf(0.5f to 8.5f),
+            clipDur = 10f,
+            binDbs = dipBins,
+            binDurationSec = 0.05f
+        )
+        assertEquals(2, specs.size)
+        assertTrue("Split ${specs[0].coreEndSec} should land near quiet dip ~4.55s", specs[0].coreEndSec in 4.2f..4.9f)
+        assertEquals(specs[0].coreEndSec, specs[1].coreStartSec, 0.001f)
     }
 
     @Test

@@ -583,7 +583,7 @@ fun CaptionEditorSection(
                 }
             }
 
-            // Segments list
+            // Segments list + global sync nudge
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -608,6 +608,41 @@ fun CaptionEditorSection(
                     Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(4.dp))
                     Text("Adicionar Frase")
+                }
+            }
+
+            if (captions.isNotEmpty()) {
+                val safeClipEnd = clipDurationSec.coerceAtLeast(0.5f)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Sincronia geral:", style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                    OutlinedButton(
+                        onClick = {
+                            onCaptionsChange(captions.map { seg ->
+                                val dur = (seg.endSec - seg.startSec).coerceAtLeast(0.20f)
+                                val ns = (seg.startSec - 0.20f).coerceIn(0f, (safeClipEnd - dur).coerceAtLeast(0f))
+                                val ne = (ns + dur).coerceAtMost(safeClipEnd)
+                                seg.copy(startSec = ns, endSec = ne)
+                            })
+                        },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier.testTag("caption_shift_all_earlier_button")
+                    ) { Text("-0.2s") }
+                    OutlinedButton(
+                        onClick = {
+                            onCaptionsChange(captions.map { seg ->
+                                val dur = (seg.endSec - seg.startSec).coerceAtLeast(0.20f)
+                                val ne = (seg.endSec + 0.20f).coerceIn(dur.coerceAtMost(safeClipEnd), safeClipEnd)
+                                val ns = (ne - dur).coerceAtLeast(0f)
+                                seg.copy(startSec = ns, endSec = ne)
+                            })
+                        },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier.testTag("caption_shift_all_later_button")
+                    ) { Text("+0.2s") }
                 }
             }
 
