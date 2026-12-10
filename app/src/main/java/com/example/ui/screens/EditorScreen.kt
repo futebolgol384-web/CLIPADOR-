@@ -160,6 +160,7 @@ fun EditorScreen(
     onTranscribeAudio: (videoId: String, startSec: Float, endSec: Float, maxWords: Int, languageTag: String, onProgress: (String) -> Unit, onResult: (ClipTranscriptionResult) -> Unit) -> Unit,
     onAutoSyncScript: (videoId: String, startSec: Float, endSec: Float, rawText: String, maxWords: Int, onResult: (List<CaptionSegment>) -> Unit) -> Unit,
     onGenerateAiOrSampleCaptions: (clipDurationSec: Float, onResult: (CaptionAiResult) -> Unit) -> Unit,
+    onRealignCaptions: (videoId: String, startSec: Float, endSec: Float, captions: List<CaptionSegment>, onResult: (List<CaptionSegment>) -> Unit) -> Unit = { _, _, _, _, _ -> },
     onSaveClip: (
         clipId: String?,
         videoId: String,
@@ -627,7 +628,7 @@ fun EditorScreen(
                 val nowMs = SystemClock.elapsedRealtime()
                 val posMs = exoPlayer.currentPosition.coerceAtLeast(0L)
                 val posSec = (posMs / 1000f).coerceIn(0f, safeDurSec)
-                if (!pendingSyncedPlay && kotlin.math.abs(currentTimeSec - posSec) > 0.015f) {
+                if (!pendingSyncedPlay && (isPlaying || kotlin.math.abs(currentTimeSec - posSec) > 0.015f)) {
                     currentTimeSec = posSec
                 }
                 if (segmentPlayActive && !pendingSyncedPlay && !seekInFlight && nowMs >= segmentSeekLockUntilMs && posSec >= latestEndSec) {
@@ -639,7 +640,7 @@ fun EditorScreen(
                     }
                 }
             }
-            delay(if (isPlaying) 24L else 140L)
+            delay(if (isPlaying) 16L else 140L)
         }
     }
 
@@ -1156,12 +1157,25 @@ fun EditorScreen(
                         ) {
                             OutlinedButton(
                                 onClick = {
-                                    startSec = currentTimeSec.coerceAtMost((activeVideo.durationSec - 0.5f).coerceAtLeast(0f))
-                                    if (endSec <= startSec + 0.5f) {
-                                        endSec = (startSec + uiState.settings.targetClipDuration.toFloat())
+                                    val oldStart = startSec
+                                    val newStart = currentTimeSec.coerceAtMost((activeVideo.durationSec - 0.5f).coerceAtLeast(0f))
+                                    val newEnd = if (endSec <= newStart + 0.5f) {
+                                        (newStart + uiState.settings.targetClipDuration.toFloat())
                                             .coerceAtMost(activeVideo.durationSec)
+                                    } else {
+                                        endSec
                                     }
-                                    customDurInput = ((endSec - startSec).roundToInt().coerceAtLeast(1)).toString()
+                                    startSec = newStart
+                                    endSec = newEnd
+                                    if (kotlin.math.abs(newStart - oldStart) > 0.01f && captions.isNotEmpty()) {
+                                        captions = CaptionStyleHelper.shiftSegmentsForStartChange(
+                                            segments = captions,
+                                            oldStartSec = oldStart,
+                                            newStartSec = newStart,
+                                            newClipDurationSec = (newEnd - newStart).coerceAtLeast(0.5f)
+                                        )
+                                    }
+                                    customDurInput = ((newEnd - newStart).roundToInt().coerceAtLeast(1)).toString()
                                 },
                                 modifier = Modifier
                                     .height(48.dp)
@@ -1206,6 +1220,7 @@ fun EditorScreen(
                         }
 
                         val applyCustomDurationSec: (Float) -> Unit = { targetLen ->
+                            val oldStart = startSec
                             val maxClipDur = activeVideo.durationSec.coerceAtLeast(1f)
                             val clampedLen = targetLen.coerceIn(1f, maxClipDur)
                             var newStart = startSec.coerceIn(0f, (maxClipDur - 0.5f).coerceAtLeast(0f))
@@ -1216,6 +1231,14 @@ fun EditorScreen(
                             }
                             startSec = newStart
                             endSec = newEnd
+                            if (kotlin.math.abs(newStart - oldStart) > 0.01f && captions.isNotEmpty()) {
+                                captions = CaptionStyleHelper.shiftSegmentsForStartChange(
+                                    segments = captions,
+                                    oldStartSec = oldStart,
+                                    newStartSec = newStart,
+                                    newClipDurationSec = (newEnd - newStart).coerceAtLeast(0.5f)
+                                )
+                            }
                             customDurInput = ((newEnd - newStart).roundToInt().coerceAtLeast(1)).toString()
                         }
 
@@ -1639,7 +1662,7 @@ fun EditorScreen(
                             SplitPortraitPreviewCanvas(
                                 previewTextureView = previewTextureView,
                                 clampedSplit = clampedSplit,
-                                relTimeProvider = { (currentTimeSec - startSec).coerceAtLeast(0f) },
+                                relTimeProvider = { currentTimeSec - startSec },
                                 isPlaying = isPlaying,
                                 captions = captions,
                                 captionStyle = captionStyle,
@@ -1734,6 +1757,16 @@ fun EditorScreen(
                                         if (latestSplitKey == targetKey) {
                                             captions = res.segments
                                             aiCaptionNotice = res.notice
+                                            captionStyle = captionStyle.copy(enabled = true)
+                                        }
+                                    }
+                                },
+                                onRealignToAudio = {
+                                    val targetKey = currentSplitKey
+                                    aiCaptionNotice = null
+                                    onRealignCaptions(activeVideo.id, startSec, endSec, captions) { aligned ->
+                                        if (latestSplitKey == targetKey) {
+                                            captions = aligned
                                             captionStyle = captionStyle.copy(enabled = true)
                                         }
                                     }

@@ -354,6 +354,9 @@ fun VnixStudioApp(viewModel: VnixViewModel) {
                                     onGenerateAiOrSampleCaptions = { dur, cb ->
                                         viewModel.generateAiOrSampleCaptions(dur, cb)
                                     },
+                                    onRealignCaptions = { vidId, s, e, caps, cb ->
+                                        viewModel.realignCaptionsToAudio(vidId, s, e, caps, cb)
+                                    },
                                     onSaveClip = { clipId, vidId, title, s, e, res, autoFollow, zoom, ox, oy, layoutMode, splitLayout, caps, capStyle ->
                                         viewModel.saveClipAndNotify(
                                             clipId, vidId, title, s, e, res, autoFollow, zoom, ox, oy, layoutMode, splitLayout, caps, capStyle

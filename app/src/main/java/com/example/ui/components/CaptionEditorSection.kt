@@ -104,6 +104,7 @@ fun CaptionEditorSection(
     onAutoSyncScript: (String) -> Unit,
     onDictatedText: (String) -> Unit,
     onGenerateAiOrSample: () -> Unit,
+    onRealignToAudio: () -> Unit = {},
     onSeekToRelSec: (Float) -> Unit
 ) {
     val context = LocalContext.current
@@ -621,28 +622,34 @@ fun CaptionEditorSection(
                     Text("Sincronia geral:", style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
                     OutlinedButton(
                         onClick = {
-                            onCaptionsChange(captions.map { seg ->
-                                val dur = (seg.endSec - seg.startSec).coerceAtLeast(0.20f)
-                                val ns = (seg.startSec - 0.20f).coerceIn(0f, (safeClipEnd - dur).coerceAtLeast(0f))
-                                val ne = (ns + dur).coerceAtMost(safeClipEnd)
-                                seg.copy(startSec = ns, endSec = ne)
-                            })
+                            onCaptionsChange(CaptionStyleHelper.nudgeSegments(captions, -0.20f, safeClipEnd))
                         },
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                        modifier = Modifier.testTag("caption_shift_all_earlier_button")
+                        modifier = Modifier
+                            .height(48.dp)
+                            .testTag("caption_shift_all_earlier_button")
                     ) { Text("-0.2s") }
                     OutlinedButton(
                         onClick = {
-                            onCaptionsChange(captions.map { seg ->
-                                val dur = (seg.endSec - seg.startSec).coerceAtLeast(0.20f)
-                                val ne = (seg.endSec + 0.20f).coerceIn(dur.coerceAtMost(safeClipEnd), safeClipEnd)
-                                val ns = (ne - dur).coerceAtLeast(0f)
-                                seg.copy(startSec = ns, endSec = ne)
-                            })
+                            onCaptionsChange(CaptionStyleHelper.nudgeSegments(captions, +0.20f, safeClipEnd))
                         },
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                        modifier = Modifier.testTag("caption_shift_all_later_button")
+                        modifier = Modifier
+                            .height(48.dp)
+                            .testTag("caption_shift_all_later_button")
                     ) { Text("+0.2s") }
+                }
+                OutlinedButton(
+                    onClick = onRealignToAudio,
+                    enabled = !isBusy && captions.any { it.text.isNotBlank() },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("caption_realign_audio_button")
+                ) {
+                    Icon(Icons.Filled.GraphicEq, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Alinhar Legendas ao Áudio (Sem Apagar Texto)")
                 }
             }
 

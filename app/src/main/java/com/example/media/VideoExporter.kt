@@ -96,8 +96,8 @@ object VideoExporter {
         onProgress: (Int, String) -> Unit
     ): ExportEntity {
         val requestedResolution = resolutionOverride ?: VideoResolution.fromId(clip.resolution)
-        val startMs = (clip.startSec.coerceAtLeast(0f) * 1000f).toLong()
-        val endMs = (clip.endSec.coerceAtMost(video.durationSec) * 1000f).toLong()
+        val startMs = kotlin.math.round(clip.startSec.coerceAtLeast(0f) * 1000.0).toLong()
+        val endMs = kotlin.math.round(clip.endSec.coerceAtMost(video.durationSec) * 1000.0).toLong()
         val durSec = ((endMs - startMs) / 1000f).coerceAtLeast(0.5f)
         if (durSec < 0.5f) {
             throw IllegalArgumentException("Duração do corte precisa ser de pelo menos 0.5 segundo.")

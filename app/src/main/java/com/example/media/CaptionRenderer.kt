@@ -39,9 +39,16 @@ object CaptionRenderer {
         timeRelSec: Float,
         style: CaptionStyle
     ): ActiveCaptionState? {
-        if (!style.enabled || segments.isEmpty()) return null
-        val idx = segments.indexOfFirst { seg ->
-            timeRelSec >= seg.startSec && timeRelSec <= seg.endSec
+        if (!style.enabled || segments.isEmpty() || timeRelSec < 0f) return null
+        val exactIdx = segments.indexOfLast { seg ->
+            seg.text.isNotBlank() && timeRelSec >= seg.startSec && timeRelSec < seg.endSec
+        }
+        val idx = if (exactIdx >= 0) {
+            exactIdx
+        } else {
+            segments.indexOfLast { seg ->
+                seg.text.isNotBlank() && timeRelSec >= seg.startSec && timeRelSec <= seg.endSec
+            }
         }
         if (idx < 0) return null
         val seg = segments[idx]

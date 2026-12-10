@@ -1,6 +1,7 @@
 package com.example.engine
 
 import android.content.Context
+import android.media.AudioFormat
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
@@ -17,6 +18,7 @@ import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.log10
 import kotlin.math.max
+import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 object CaptionTools {
@@ -103,6 +105,51 @@ object CaptionTools {
         }
     }
 
+    private fun splitWordsIntoViralChunks(
+        words: List<String>,
+        maxWordsPerChunk: Int
+    ): List<List<String>> {
+        val chunkWords = maxWordsPerChunk.coerceIn(1, 8)
+        if (words.size <= chunkWords && words.dropLast(1).none {
+                val c = it.lastOrNull()
+                c == '.' || c == '!' || c == '?'
+            }
+        ) {
+            return listOf(words)
+        }
+        val result = mutableListOf<List<String>>()
+        var cur = mutableListOf<String>()
+        for ((idx, word) in words.withIndex()) {
+            cur.add(word)
+            val lastChar = word.lastOrNull()
+            val hasRemaining = idx < words.lastIndex
+            val strongSentenceEnd = lastChar == '.' || lastChar == '!' || lastChar == '?'
+            val clauseBreak = (lastChar == ',' || lastChar == ';' || lastChar == ':') && cur.size >= 2
+            val reachedLimit = cur.size >= chunkWords
+            if (reachedLimit || (hasRemaining && (strongSentenceEnd || (words.size > chunkWords && clauseBreak)))) {
+                result.add(cur)
+                cur = mutableListOf()
+            }
+        }
+        if (cur.isNotEmpty()) {
+            result.add(cur)
+        }
+        return result
+    }
+
+    private fun weightForWords(words: List<String>): Float {
+        if (words.isEmpty()) return 2f
+        return words.sumOf { w ->
+            val coreLen = w.count { it.isLetterOrDigit() }.coerceIn(2, 16)
+            val pauseExtra = when (w.lastOrNull()) {
+                '.', '!', '?' -> 3
+                ',', ';', ':' -> 2
+                else -> 0
+            }
+            coreLen + 2 + pauseExtra
+        }.toFloat().coerceAtLeast(1f)
+    }
+
     /**
      * Splits a script or dictated text into short viral chunks (e.g. 3-4 words) and aligns
      * them smoothly onto detected speech windows weighted by phonetic length so captions stay
@@ -114,52 +161,121 @@ object CaptionTools {
         speechWindows: List<Pair<Float, Float>> = emptyList(),
         maxWordsPerChunk: Int = 4,
         energyProfile: FloatArray? = null,
-        energyBinSec: Float = 0.05f
+        energyBinSec: Float = 0.05f,
+        energyOriginOffsetSec: Float = 0f
     ): List<CaptionSegment> {
         val words = rawText.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
         if (words.isEmpty()) return emptyList()
 
-        val safeDur = clipDurationSec.coerceAtLeast(0.5f)
-        val chunkWords = maxWordsPerChunk.coerceIn(1, 8)
-        val chunkWordLists = words.chunked(chunkWords)
+        val chunkWordLists = splitWordsIntoViralChunks(words, maxWordsPerChunk)
         val chunks = chunkWordLists.map { it.joinToString(" ") }
+        val chunkWeights = chunkWordLists.map { weightForWords(it) }
+
+        val ranges = alignWeightedItemsToSpeech(
+            itemWordCounts = chunkWordLists.map { it.size },
+            itemWeights = chunkWeights,
+            clipDurationSec = clipDurationSec,
+            speechWindows = speechWindows,
+            energyProfile = energyProfile,
+            energyBinSec = energyBinSec,
+            energyOriginOffsetSec = energyOriginOffsetSec
+        )
+
+        return chunks.mapIndexed { idx, chunkText ->
+            val (s, e) = ranges[idx]
+            CaptionSegment(
+                id = "cap_${UUID.randomUUID().toString().take(8)}",
+                startSec = s,
+                endSec = e,
+                text = chunkText
+            )
+        }
+    }
+
+    /**
+     * Re-aligns already edited/existing [segments] (preserving their exact IDs and text lines)
+     * onto locally measured [speechWindows] and [energyProfile] so captions snap back into rhythm
+     * with the spoken audio.
+     */
+    fun realignSegmentsToSpeech(
+        segments: List<CaptionSegment>,
+        clipDurationSec: Float,
+        speechWindows: List<Pair<Float, Float>>,
+        energyProfile: FloatArray? = null,
+        energyBinSec: Float = 0.05f
+    ): List<CaptionSegment> {
+        val nonBlank = segments.filter { it.text.isNotBlank() }
+        if (nonBlank.isEmpty()) return emptyList()
+
+        val wordLists = nonBlank.map { seg ->
+            seg.text.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+        }
+        val weights = wordLists.map { weightForWords(it) }
+        val ranges = alignWeightedItemsToSpeech(
+            itemWordCounts = wordLists.map { it.size },
+            itemWeights = weights,
+            clipDurationSec = clipDurationSec,
+            speechWindows = speechWindows,
+            energyProfile = energyProfile,
+            energyBinSec = energyBinSec,
+            energyOriginOffsetSec = 0f
+        )
+
+        return nonBlank.mapIndexed { idx, seg ->
+            val (s, e) = ranges[idx]
+            seg.copy(startSec = s, endSec = e)
+        }
+    }
+
+    private fun alignWeightedItemsToSpeech(
+        itemWordCounts: List<Int>,
+        itemWeights: List<Float>,
+        clipDurationSec: Float,
+        speechWindows: List<Pair<Float, Float>>,
+        energyProfile: FloatArray?,
+        energyBinSec: Float,
+        energyOriginOffsetSec: Float
+    ): List<Pair<Float, Float>> {
+        if (itemWeights.isEmpty()) return emptyList()
+        val safeDur = clipDurationSec.coerceAtLeast(0.5f)
+        val totalWords = itemWordCounts.sum()
 
         var windows = speechWindows
             .map { (s, e) -> s.coerceIn(0f, safeDur) to e.coerceIn(0f, safeDur) }
             .filter { (s, e) -> e - s >= 0.15f }
+            .sortedBy { it.first }
             .ifEmpty { listOf(0f to safeDur) }
 
-        val chunkWeights = chunkWordLists.map { list ->
-            list.sumOf { w -> w.length.coerceIn(2, 16) + 2 }.toFloat()
-        }
-        val totalWeight = chunkWeights.sum().coerceAtLeast(1f)
+        val totalWeight = itemWeights.sum().coerceAtLeast(1f)
 
         if (energyProfile != null && energyProfile.isNotEmpty() && energyBinSec > 0.005f) {
-            if (chunks.size == 1 && windows.size > 1 && words.size <= 4) {
+            if (itemWeights.size == 1 && windows.size > 1 && totalWords <= 4) {
                 val totalSpanDur = windows.sumOf { (s, e) -> (e - s).toDouble() }.toFloat()
-                val maxNaturalSec = max(1.6f, words.size * 0.55f)
+                val maxNaturalSec = max(1.6f, totalWords * 0.55f)
                 if (totalSpanDur > maxNaturalSec) {
                     val bestWindow = windows.maxByOrNull { (ws, we) ->
-                        val b0 = (ws / energyBinSec).toInt().coerceIn(0, energyProfile.lastIndex)
-                        val b1 = ((we - 0.001f) / energyBinSec).toInt().coerceIn(b0, energyProfile.lastIndex)
+                        val b0 = ((ws - energyOriginOffsetSec) / energyBinSec).toInt().coerceIn(0, energyProfile.lastIndex)
+                        val b1 = (((we - energyOriginOffsetSec) - 0.001f) / energyBinSec).toInt().coerceIn(b0, energyProfile.lastIndex)
                         var sum = 0.0
                         for (b in b0..b1) sum += energyProfile[b]
                         sum
                     }
-                    if (bestWindow != null && (bestWindow.second - bestWindow.first) >= max(0.35f, words.size * 0.20f)) {
+                    if (bestWindow != null && (bestWindow.second - bestWindow.first) >= max(0.35f, totalWords * 0.20f)) {
                         windows = listOf(bestWindow)
                     }
                 }
             }
 
-            // Build cumulative vocal-energy timeline strictly over active speech bins
+            // Build cumulative vocal-energy timeline strictly over active speech bins aligned by energyOriginOffsetSec
             val activeBins = mutableListOf<Triple<Float, Float, Float>>() // (start, end, energy)
             for ((ws, we) in windows) {
-                val b0 = (ws / energyBinSec).toInt().coerceIn(0, energyProfile.lastIndex)
-                val b1 = ((we - 0.001f) / energyBinSec).toInt().coerceIn(b0, energyProfile.lastIndex)
+                val b0 = ((ws - energyOriginOffsetSec) / energyBinSec).toInt().coerceIn(0, energyProfile.lastIndex)
+                val b1 = (((we - energyOriginOffsetSec) - 0.001f) / energyBinSec).toInt().coerceIn(b0, energyProfile.lastIndex)
                 for (b in b0..b1) {
-                    val bs = max(ws, b * energyBinSec)
-                    val be = minOf(we, (b + 1) * energyBinSec)
+                    val binStart = energyOriginOffsetSec + b * energyBinSec
+                    val binEnd = energyOriginOffsetSec + (b + 1) * energyBinSec
+                    val bs = max(ws, binStart)
+                    val be = minOf(we, binEnd)
                     if (be > bs + 0.001f) {
                         val eVal = energyProfile[b].coerceAtLeast(0f)
                         activeBins.add(Triple(bs, be, eVal * (be - bs)))
@@ -179,14 +295,15 @@ object CaptionTools {
                 }
                 val totalEnergy = weights.sum().coerceAtLeast(1e-5f)
 
-                fun timeAtFraction(frac: Float): Float {
+                fun timeAtFraction(frac: Float, isStartBoundary: Boolean): Float {
                     if (frac <= 0f) return activeBins.first().first
                     if (frac >= 1f) return activeBins.last().second
                     val target = frac * totalEnergy
                     var acc = 0f
                     for (i in activeBins.indices) {
                         val w = weights[i]
-                        if (acc + w >= target) {
+                        val hit = if (isStartBoundary) (acc + w > target + 1e-6f) else (acc + w >= target - 1e-6f)
+                        if (hit) {
                             val local = ((target - acc) / w.coerceAtLeast(1e-6f)).coerceIn(0f, 1f)
                             val (bs, be, _) = activeBins[i]
                             return bs + (be - bs) * local
@@ -196,35 +313,27 @@ object CaptionTools {
                     return activeBins.last().second
                 }
 
-                val result = mutableListOf<CaptionSegment>()
+                val rawRanges = mutableListOf<Pair<Float, Float>>()
                 var cumW = 0f
-                chunks.forEachIndexed { idx, chunkText ->
+                for (idx in itemWeights.indices) {
                     val startFrac = cumW / totalWeight
-                    cumW += chunkWeights[idx]
+                    cumW += itemWeights[idx]
                     val endFrac = (cumW / totalWeight).coerceIn(startFrac, 1f)
-                    val segStart = timeAtFraction(startFrac).coerceIn(0f, (safeDur - 0.15f).coerceAtLeast(0f))
-                    val rawEnd = timeAtFraction(endFrac)
-                    val segEnd = rawEnd.coerceAtLeast((segStart + 0.18f).coerceAtMost(safeDur)).coerceAtMost(safeDur)
-                    result.add(
-                        CaptionSegment(
-                            id = "cap_${UUID.randomUUID().toString().take(8)}",
-                            startSec = segStart,
-                            endSec = segEnd,
-                            text = chunkText
-                        )
-                    )
+                    val segStart = timeAtFraction(startFrac, isStartBoundary = true)
+                    val segEnd = timeAtFraction(endFrac, isStartBoundary = false)
+                    rawRanges.add(segStart to segEnd)
                 }
-                return result
+                return snapRangesToSpeechWindows(rawRanges, windows, safeDur)
             }
         }
 
         val totalSpeechDur = windows.sumOf { (s, e) -> (e - s).toDouble() }.toFloat().coerceAtLeast(0.25f)
-        val result = mutableListOf<CaptionSegment>()
+        val rawRanges = mutableListOf<Pair<Float, Float>>()
         var windowIdx = 0
         var windowCursor = windows[0].first
 
-        chunks.forEachIndexed { idx, chunkText ->
-            val chunkDurTarget = (totalSpeechDur * (chunkWeights[idx] / totalWeight)).coerceAtLeast(0.20f)
+        for (idx in itemWeights.indices) {
+            val chunkDurTarget = (totalSpeechDur * (itemWeights[idx] / totalWeight)).coerceAtLeast(0.20f)
 
             while (windowIdx < windows.lastIndex && windowCursor >= windows[windowIdx].second - 0.08f) {
                 windowIdx++
@@ -233,7 +342,7 @@ object CaptionTools {
 
             val segStart = windowCursor.coerceIn(0f, (safeDur - 0.15f).coerceAtLeast(0f))
             val winEnd = windows[windowIdx].second
-            val isLast = idx == chunks.lastIndex
+            val isLast = idx == itemWeights.lastIndex
             val segEnd = if (isLast) {
                 max(segStart + 0.22f, windows.last().second).coerceAtMost(safeDur)
             } else {
@@ -250,17 +359,55 @@ object CaptionTools {
                 }
             }.coerceAtLeast((segStart + 0.15f).coerceAtMost(safeDur))
 
-            result.add(
-                CaptionSegment(
-                    id = "cap_${UUID.randomUUID().toString().take(8)}",
-                    startSec = segStart,
-                    endSec = segEnd,
-                    text = chunkText
-                )
-            )
+            rawRanges.add(segStart to segEnd)
             windowCursor = segEnd
         }
-        return result
+        return snapRangesToSpeechWindows(rawRanges, windows, safeDur)
+    }
+
+    /**
+     * Prevents captions from popping up early at the trailing edge of a previous speech burst
+     * before a silence pause, or bleeding slightly past a pause into the next burst.
+     */
+    private fun snapRangesToSpeechWindows(
+        rawRanges: List<Pair<Float, Float>>,
+        windows: List<Pair<Float, Float>>,
+        safeDur: Float
+    ): List<Pair<Float, Float>> {
+        if (rawRanges.isEmpty()) return emptyList()
+        val hasGaps = windows.size > 1
+        val out = mutableListOf<Pair<Float, Float>>()
+        var prevEnd = 0f
+
+        for (i in rawRanges.indices) {
+            var s = rawRanges[i].first.coerceIn(prevEnd, (safeDur - 0.15f).coerceAtLeast(prevEnd))
+            var e = rawRanges[i].second.coerceIn(s, safeDur)
+
+            if (hasGaps) {
+                for (wIdx in 0 until windows.lastIndex) {
+                    val wCur = windows[wIdx]
+                    val wNext = windows[wIdx + 1]
+                    val gap = wNext.first - wCur.second
+                    if (gap >= 0.12f) {
+                        // If start fell into the final <=120ms tail of wCur while end is in wNext+, jump across the gap to wNext.first
+                        if (s >= wCur.second - 0.12f && s < wNext.first && e >= wNext.first + 0.18f) {
+                            s = max(prevEnd, wNext.first)
+                        }
+                        // If end barely spilled <=100ms past the silence pause into wNext while start was well inside wCur, clamp to wCur.second
+                        if (s <= wCur.second - 0.18f && e > wCur.second && e <= wNext.first + 0.10f) {
+                            e = wCur.second
+                        }
+                    }
+                }
+            }
+
+            val clampedS = s.coerceIn(prevEnd, (safeDur - 0.15f).coerceAtLeast(prevEnd))
+            val minEnd = (clampedS + 0.18f).coerceAtMost(safeDur)
+            val clampedE = e.coerceIn(minEnd, safeDur)
+            out.add(clampedS to clampedE)
+            prevEnd = clampedE
+        }
+        return out
     }
 
     /**
@@ -295,14 +442,18 @@ object CaptionTools {
         val pcm16kMonoLe: ByteArray,
         val fineSpeechWindows: List<Pair<Float, Float>> = emptyList(),
         val voiceEnergyBins: FloatArray = FloatArray(0),
-        val binDurationSec: Float = 0.05f
+        val binDurationSec: Float = 0.05f,
+        val energyOriginSec: Float = 0f
     )
 
     data class ExtractedClipAudio(
         val clipDurationSec: Float,
         val speechWindows: List<Pair<Float, Float>>,
         val phrasePcmWindows: List<SpeechWindowPcm>,
-        val fullPcm16kMonoLe: ByteArray = ByteArray(0)
+        val fullPcm16kMonoLe: ByteArray = ByteArray(0),
+        val fineSpeechWindows: List<Pair<Float, Float>> = emptyList(),
+        val voiceEnergyBins: FloatArray = FloatArray(0),
+        val binDurationSec: Float = 0.05f
     )
 
     /**
@@ -372,12 +523,15 @@ object CaptionTools {
             extractor.selectTrack(audioIdx)
             val mime = audioFormat.getString(MediaFormat.KEY_MIME)
                 ?: return@withContext ExtractedClipAudio(clipDur, emptyList(), emptyList())
-            val sampleRate = if (audioFormat.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+            var sampleRate = if (audioFormat.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
                 audioFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE).coerceAtLeast(8000)
             } else 44100
-            val channelCount = if (audioFormat.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+            var channelCount = if (audioFormat.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
                 audioFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceAtLeast(1)
             } else 2
+            var pcmEncoding = if (audioFormat.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
+                audioFormat.getInteger(MediaFormat.KEY_PCM_ENCODING)
+            } else AudioFormat.ENCODING_PCM_16BIT
 
             codec = MediaCodec.createDecoderByType(mime)
             codec.configure(audioFormat, null, null, 0)
@@ -388,17 +542,17 @@ object CaptionTools {
             extractor.seekTo(startUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
 
             val bufferInfo = MediaCodec.BufferInfo()
-            val invSampleRate = 1f / sampleRate
-            val stepRatio = 16000.0 / sampleRate.toDouble()
-            // 1-pole vocal bandpass (~280 Hz - 3400 Hz) separates speech from game bass/hiss
-            val hpAlpha = kotlin.math.exp(-2.0 * Math.PI * 280.0 / sampleRate).toFloat()
-            val lpAlpha = (1.0 - kotlin.math.exp(-2.0 * Math.PI * 3400.0 / sampleRate)).toFloat()
+            var invSampleRate = 1f / sampleRate
+            var stepRatio = 16000.0 / sampleRate.toDouble()
+            // 1-pole vocal bandpass (~280 Hz - 3400 Hz) at full decoded sample rate
+            var hpAlpha = kotlin.math.exp(-2.0 * Math.PI * 280.0 / sampleRate).toFloat()
+            var lpAlpha = (1.0 - kotlin.math.exp(-2.0 * Math.PI * 3400.0 / sampleRate)).toFloat()
             var hpState = 0f
             var lpState = 0f
             var prevRawMono = 0f
             var resamplePhase = 0.0
             var prevMono = 0f
-            var alignedLeadingSilence = false
+            var writtenPcmSamples = 0
             var sawInputEos = false
             var sawOutputEos = false
 
@@ -426,57 +580,88 @@ object CaptionTools {
                     if (outBuf != null && bufferInfo.size > 0 && bufferInfo.presentationTimeUs >= startUs - 200_000L) {
                         outBuf.position(bufferInfo.offset)
                         outBuf.limit(bufferInfo.offset + bufferInfo.size)
-                        val shortBuf = outBuf.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
-                        val ch = channelCount
-                        val totalFrames = shortBuf.remaining() / ch
+                        val ch = channelCount.coerceAtLeast(1)
                         val ptsRelSec = (bufferInfo.presentationTimeUs - startUs) / 1_000_000f
-                        val frameStride = if (capturePcm) 1 else 6
-                        var f = 0
-                        while (f < totalFrames) {
+                        val isFloatPcm = pcmEncoding == AudioFormat.ENCODING_PCM_FLOAT
+                        val shortBuf = if (!isFloatPcm) outBuf.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer() else null
+                        val floatBuf = if (isFloatPcm) outBuf.order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer() else null
+                        val totalFrames = if (isFloatPcm) (floatBuf!!.remaining() / ch) else (shortBuf!!.remaining() / ch)
+
+                        for (f in 0 until totalFrames) {
                             var mono = 0f
                             val base = f * ch
-                            for (c in 0 until ch) {
-                                mono += shortBuf.get(base + c) / 32768f
+                            if (isFloatPcm) {
+                                val fb = floatBuf!!
+                                for (c in 0 until ch) mono += fb.get(base + c)
+                            } else {
+                                val sb = shortBuf!!
+                                for (c in 0 until ch) mono += sb.get(base + c) / 32768f
                             }
                             mono /= ch
+
                             val hp = hpAlpha * (hpState + mono - prevRawMono)
                             hpState = hp
                             prevRawMono = mono
                             lpState += lpAlpha * (hp - lpState)
+
                             val tRel = ptsRelSec + f * invSampleRate
                             if (tRel in 0f..clipDur) {
-                                if (!capturePcm || (f % 4 == 0)) {
+                                if (f % 4 == 0) {
                                     val bin = (tRel / binDurationSec).toInt().coerceIn(0, numBins - 1)
                                     binSumSq[bin] += (lpState * lpState).toDouble()
                                     binCounts[bin]++
                                 }
                                 if (pcmOut != null && pcmOut.size() < maxPcmBytes) {
-                                    if (!alignedLeadingSilence) {
-                                        alignedLeadingSilence = true
-                                        val leadSamples = (tRel * 16000f).toInt().coerceIn(0, 16000)
-                                        repeat(leadSamples) {
-                                            pcmOut.write(0)
-                                            pcmOut.write(0)
+                                    // Lock 16kHz PCM byte offsets tightly to true tRel across gaps/initial silence
+                                    if (f == 0 || writtenPcmSamples == 0) {
+                                        val expectedSample = (tRel * 16000.0).roundToInt().coerceAtLeast(0)
+                                        if (expectedSample - writtenPcmSamples > 320) {
+                                            val maxSamplesRemaining = (maxPcmBytes - pcmOut.size()) / 2
+                                            val gap = (expectedSample - writtenPcmSamples).coerceIn(0, maxSamplesRemaining)
+                                            repeat(gap) {
+                                                pcmOut.write(0)
+                                                pcmOut.write(0)
+                                            }
+                                            writtenPcmSamples += gap
+                                            resamplePhase = 0.0
                                         }
                                     }
-                                    resamplePhase += stepRatio
-                                    while (resamplePhase >= 1.0 && pcmOut.size() < maxPcmBytes) {
-                                        resamplePhase -= 1.0
-                                        val frac = (1.0 - resamplePhase).toFloat().coerceIn(0f, 1f)
-                                        val interp = prevMono + (mono - prevMono) * frac
-                                        val pcmSample = (interp.coerceIn(-1f, 1f) * 32767f).toInt().coerceIn(-32768, 32767)
-                                        pcmOut.write(pcmSample and 0xFF)
-                                        pcmOut.write((pcmSample ushr 8) and 0xFF)
+                                    val expectedCur = (tRel * 16000.0).roundToInt()
+                                    if (expectedCur + 320 >= writtenPcmSamples) {
+                                        resamplePhase += stepRatio
+                                        while (resamplePhase >= 1.0 && pcmOut.size() < maxPcmBytes) {
+                                            resamplePhase -= 1.0
+                                            val frac = (1.0 - resamplePhase).toFloat().coerceIn(0f, 1f)
+                                            val interp = prevMono + (mono - prevMono) * frac
+                                            val pcmSample = (interp.coerceIn(-1f, 1f) * 32767f).toInt().coerceIn(-32768, 32767)
+                                            pcmOut.write(pcmSample and 0xFF)
+                                            pcmOut.write((pcmSample ushr 8) and 0xFF)
+                                            writtenPcmSamples++
+                                        }
                                     }
                                 }
                             }
                             prevMono = mono
-                            f += frameStride
                         }
                     }
                     codec.releaseOutputBuffer(outIdx, false)
                     if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
                         sawOutputEos = true
+                    }
+                } else if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    val newFmt = codec.outputFormat
+                    if (newFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                        sampleRate = newFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE).coerceAtLeast(8000)
+                        invSampleRate = 1f / sampleRate
+                        stepRatio = 16000.0 / sampleRate.toDouble()
+                        hpAlpha = kotlin.math.exp(-2.0 * Math.PI * 280.0 / sampleRate).toFloat()
+                        lpAlpha = (1.0 - kotlin.math.exp(-2.0 * Math.PI * 3400.0 / sampleRate)).toFloat()
+                    }
+                    if (newFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                        channelCount = newFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceAtLeast(1)
+                    }
+                    if (newFmt.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
+                        pcmEncoding = newFmt.getInteger(MediaFormat.KEY_PCM_ENCODING)
                     }
                 } else if (outIdx == MediaCodec.INFO_TRY_AGAIN_LATER && sawInputEos) {
                     // continue draining
@@ -605,7 +790,8 @@ object CaptionTools {
                             pcm16kMonoLe = capturedFullPcm.copyOfRange(startByte, endByte),
                             fineSpeechWindows = subWindowsInPhrase,
                             voiceEnergyBins = slicedEnergy,
-                            binDurationSec = binDurationSec
+                            binDurationSec = binDurationSec,
+                            energyOriginSec = eBinStart * binDurationSec
                         )
                     )
                 }
@@ -616,7 +802,10 @@ object CaptionTools {
             clipDurationSec = clipDur,
             speechWindows = splitWindows,
             phrasePcmWindows = phrasePcm,
-            fullPcm16kMonoLe = capturedFullPcm
+            fullPcm16kMonoLe = capturedFullPcm,
+            fineSpeechWindows = fineWindows,
+            voiceEnergyBins = syllableActivityBins,
+            binDurationSec = binDurationSec
         )
     }
 

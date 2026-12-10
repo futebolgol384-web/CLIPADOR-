@@ -489,24 +489,71 @@ class VnixViewModel(application: Application) : AndroidViewModel(application) {
                     onResult(srtSegments)
                     emitToast("${srtSegments.size} legendas .SRT importadas!")
                 } else {
-                    val windows = CaptionTools.detectSpeechWindowsLocal(
+                    val extracted = CaptionTools.extractSpeechWindowsAndPcm(
                         context = getApplication(),
                         uri = Uri.parse(video.uriString),
                         clipStartSec = startSec,
                         clipEndSec = endSec,
-                        silenceDb = uiState.value.settings.silenceDb
+                        silenceDb = uiState.value.settings.silenceDb,
+                        capturePcm = false
                     )
                     val chunks = CaptionTools.autoChunkTextToSegments(
                         rawText = rawText,
                         clipDurationSec = clipDur,
-                        speechWindows = windows,
-                        maxWordsPerChunk = maxWordsPerChunk
+                        speechWindows = extracted.fineSpeechWindows.ifEmpty { extracted.speechWindows },
+                        maxWordsPerChunk = maxWordsPerChunk,
+                        energyProfile = extracted.voiceEnergyBins,
+                        energyBinSec = extracted.binDurationSec
                     )
                     onResult(chunks)
                     emitToast("Texto dividido e sincronizado em ${chunks.size} legendas!")
                 }
             } catch (t: Throwable) {
+                if (t is CancellationException) throw t
                 emitToast("Erro ao sincronizar texto: ${t.message}", isError = true)
+            } finally {
+                isTrackingFlow.value = false
+            }
+        }
+    }
+
+    fun realignCaptionsToAudio(
+        videoId: String,
+        startSec: Float,
+        endSec: Float,
+        currentCaptions: List<CaptionSegment>,
+        onResult: (List<CaptionSegment>) -> Unit
+    ) {
+        val video = uiState.value.videos.firstOrNull { it.id == videoId } ?: return
+        val nonBlank = currentCaptions.filter { it.text.isNotBlank() }
+        if (nonBlank.isEmpty()) {
+            emitToast("Adicione ou transcreva legendas antes de alinhar ao áudio.", isError = true)
+            return
+        }
+        viewModelScope.launch {
+            isTrackingFlow.value = true
+            try {
+                val clipDur = (endSec - startSec).coerceAtLeast(0.5f)
+                val extracted = CaptionTools.extractSpeechWindowsAndPcm(
+                    context = getApplication(),
+                    uri = Uri.parse(video.uriString),
+                    clipStartSec = startSec,
+                    clipEndSec = endSec,
+                    silenceDb = uiState.value.settings.silenceDb,
+                    capturePcm = false
+                )
+                val synced = CaptionTools.realignSegmentsToSpeech(
+                    segments = nonBlank,
+                    clipDurationSec = clipDur,
+                    speechWindows = extracted.fineSpeechWindows.ifEmpty { extracted.speechWindows },
+                    energyProfile = extracted.voiceEnergyBins,
+                    energyBinSec = extracted.binDurationSec
+                )
+                onResult(synced)
+                emitToast("Legendas realinhadas com a energia vocal do clipe!")
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+                emitToast("Erro ao alinhar legendas ao áudio: ${t.message}", isError = true)
             } finally {
                 isTrackingFlow.value = false
             }

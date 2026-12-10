@@ -213,10 +213,62 @@ object CaptionStyleHelper {
             .mapNotNull { seg ->
                 val txt = seg.text.trim()
                 if (txt.isEmpty()) return@mapNotNull null
+                if (seg.endSec <= 0.05f || seg.startSec >= safeMax - 0.05f) return@mapNotNull null
                 val s = seg.startSec.coerceIn(0f, (safeMax - 0.2f).coerceAtLeast(0f))
                 val e = seg.endSec.coerceIn(s + 0.2f, safeMax)
                 seg.copy(startSec = s, endSec = e, text = txt)
             }
             .sortedBy { it.startSec }
+    }
+
+    /**
+     * Shifts clip-relative caption timestamps when the clip's trim start moves from [oldStartSec]
+     * to [newStartSec], keeping existing captions locked to the exact spoken words in the video.
+     */
+    fun shiftSegmentsForStartChange(
+        segments: List<CaptionSegment>,
+        oldStartSec: Float,
+        newStartSec: Float,
+        newClipDurationSec: Float
+    ): List<CaptionSegment> {
+        val delta = oldStartSec - newStartSec
+        val safeDur = newClipDurationSec.coerceAtLeast(0.5f)
+        return segments
+            .mapNotNull { seg ->
+                val shiftedStart = seg.startSec + delta
+                val shiftedEnd = seg.endSec + delta
+                if (shiftedEnd <= 0.05f || shiftedStart >= safeDur - 0.05f) {
+                    return@mapNotNull null
+                }
+                val s = shiftedStart.coerceIn(0f, (safeDur - 0.2f).coerceAtLeast(0f))
+                val e = shiftedEnd.coerceIn(s + 0.2f, safeDur)
+                seg.copy(startSec = s, endSec = e)
+            }
+            .sortedBy { it.startSec }
+    }
+
+    /**
+     * Nudges all captions uniformly by [deltaSec] while clamping cleanly to [0f..clipDurationSec]
+     * without collapsing durations or overlapping neighboring segments.
+     */
+    fun nudgeSegments(
+        segments: List<CaptionSegment>,
+        deltaSec: Float,
+        clipDurationSec: Float
+    ): List<CaptionSegment> {
+        if (segments.isEmpty()) return emptyList()
+        val safeEnd = clipDurationSec.coerceAtLeast(0.5f)
+        val sorted = segments.sortedBy { it.startSec }
+        val shifted = mutableListOf<CaptionSegment>()
+        for (seg in sorted) {
+            val origDur = (seg.endSec - seg.startSec).coerceAtLeast(0.20f)
+            val prevEnd = shifted.lastOrNull()?.endSec ?: 0f
+            val minStart = prevEnd.coerceAtMost((safeEnd - 0.20f).coerceAtLeast(0f))
+            val rawStart = seg.startSec + deltaSec
+            val ns = rawStart.coerceIn(minStart, (safeEnd - 0.20f).coerceAtLeast(minStart))
+            val ne = (ns + origDur).coerceIn((ns + 0.20f).coerceAtMost(safeEnd), safeEnd)
+            shifted.add(seg.copy(startSec = ns, endSec = ne))
+        }
+        return shifted
     }
 }

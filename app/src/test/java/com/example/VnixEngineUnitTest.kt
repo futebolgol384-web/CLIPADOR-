@@ -834,4 +834,80 @@ class VnixEngineUnitTest {
         assertEquals(AiProvider.GEMINI, pickManual.primary)
         assertEquals(null, pickManual.fallback)
     }
+
+    @Test
+    fun captionRhythm_trimShiftNudgeAndRealignPreserveSync() {
+        val original = listOf(
+            CaptionSegment("a", startSec = 1.0f, endSec = 3.0f, text = "Primeira frase"),
+            CaptionSegment("b", startSec = 4.0f, endSec = 6.5f, text = "Segunda frase"),
+            CaptionSegment("c", startSec = 8.0f, endSec = 9.5f, text = "Terceira frase")
+        )
+
+        // Moving trim start from 10s -> 12s shifts clip-relative timestamps by -2s and drops out-of-window segs
+        val shiftedForward = CaptionStyleHelper.shiftSegmentsForStartChange(
+            segments = original,
+            oldStartSec = 10f,
+            newStartSec = 12f,
+            newClipDurationSec = 6f
+        )
+        assertEquals(2, shiftedForward.size)
+        assertEquals(0.0f, shiftedForward[0].startSec, 0.01f)
+        assertEquals(1.0f, shiftedForward[0].endSec, 0.01f)
+        assertEquals(2.0f, shiftedForward[1].startSec, 0.01f)
+        assertEquals(4.5f, shiftedForward[1].endSec, 0.01f)
+
+        // Shortening clip drops out-of-bounds trailing segments cleanly instead of squashing into final 0.2s
+        val clampedShort = CaptionStyleHelper.clampSegments(original, maxDurationSec = 5.0f)
+        assertEquals(2, clampedShort.size)
+        assertEquals("a", clampedShort[0].id)
+        assertEquals(5.0f, clampedShort[1].endSec, 0.01f)
+
+        // Nudge preserves durations and strictly prevents neighbor overlap
+        val packed = listOf(
+            CaptionSegment("1", startSec = 0.05f, endSec = 1.05f, text = "Um"),
+            CaptionSegment("2", startSec = 1.05f, endSec = 2.05f, text = "Dois")
+        )
+        val nudgedBack = CaptionStyleHelper.nudgeSegments(packed, deltaSec = -0.20f, clipDurationSec = 4f)
+        assertEquals(0.0f, nudgedBack[0].startSec, 0.01f)
+        assertEquals(1.0f, nudgedBack[0].endSec, 0.01f)
+        assertTrue(nudgedBack[1].startSec >= nudgedBack[0].endSec - 0.001f)
+        assertEquals(1.0f, nudgedBack[1].endSec - nudgedBack[1].startSec, 0.01f)
+
+        // Realign preserves IDs & texts while snapping timestamps onto vocal energy bursts
+        val energy = FloatArray(100) { idx ->
+            when {
+                idx in 20..44 -> 0.85f // 1.0..2.25s
+                idx in 60..89 -> 0.90f // 3.0..4.50s
+                else -> 0.02f
+            }
+        }
+        val realigned = CaptionTools.realignSegmentsToSpeech(
+            segments = listOf(
+                CaptionSegment("id1", 0.0f, 0.8f, "Fala um"),
+                CaptionSegment("id2", 0.8f, 1.6f, "Fala dois")
+            ),
+            clipDurationSec = 5.0f,
+            speechWindows = listOf(1.0f to 2.25f, 3.0f to 4.5f),
+            energyProfile = energy,
+            energyBinSec = 0.05f
+        )
+        assertEquals(2, realigned.size)
+        assertEquals("id1", realigned[0].id)
+        assertEquals("Fala um", realigned[0].text)
+        assertEquals("id2", realigned[1].id)
+        assertEquals("Fala dois", realigned[1].text)
+        assertTrue("First segment should snap to >= 0.95s burst, got ${realigned[0].startSec}", realigned[0].startSec >= 0.95f)
+        assertTrue("Second segment should snap to second burst (~3.0s), got ${realigned[1].startSec}", realigned[1].startSec >= 2.95f)
+
+        // Exact boundary transition & negative pre-roll guard in CaptionRenderer
+        val style = CaptionPreset.VIRAL_NEON.style.copy(enabled = true)
+        val touching = listOf(
+            CaptionSegment("s1", 1.0f, 2.0f, "Primeiro"),
+            CaptionSegment("s_blank", 2.0f, 2.5f, "   "),
+            CaptionSegment("s2", 2.0f, 3.5f, "Segundo")
+        )
+        assertEquals(null, CaptionRenderer.resolveActiveState(touching, -0.25f, style))
+        val atBoundary = CaptionRenderer.resolveActiveState(touching, 2.0f, style)
+        assertEquals("s2", atBoundary?.segment?.id)
+    }
 }

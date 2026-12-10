@@ -144,18 +144,24 @@ object AudioTranscriber {
                 val localSubWindows = activeSubWindows.map { (fs, fe) ->
                     (fs - windowOrigin).coerceAtLeast(0f) to (fe - windowOrigin).coerceAtLeast(0.15f)
                 }
+                val energyOffsetInLocal = if (window.voiceEnergyBins.isNotEmpty()) {
+                    window.energyOriginSec - windowOrigin
+                } else {
+                    0f
+                }
+                val prevEnd = resultSegments.lastOrNull()?.endSec ?: 0f
                 val chunked = CaptionTools.autoChunkTextToSegments(
                     rawText = spoken,
                     clipDurationSec = spanDur,
                     speechWindows = localSubWindows,
                     maxWordsPerChunk = maxWordsPerChunk,
                     energyProfile = window.voiceEnergyBins,
-                    energyBinSec = window.binDurationSec
+                    energyBinSec = window.binDurationSec,
+                    energyOriginOffsetSec = energyOffsetInLocal
                 ).map { seg ->
-                    seg.copy(
-                        startSec = (windowOrigin + seg.startSec).coerceIn(0f, clipDur),
-                        endSec = (windowOrigin + seg.endSec).coerceIn(0f, clipDur)
-                    )
+                    val absS = (windowOrigin + seg.startSec).coerceIn(prevEnd, (clipDur - 0.15f).coerceAtLeast(prevEnd))
+                    val absE = (windowOrigin + seg.endSec).coerceIn((absS + 0.18f).coerceAtMost(clipDur), clipDur)
+                    seg.copy(startSec = absS, endSec = absE)
                 }
                 resultSegments.addAll(chunked)
             }
