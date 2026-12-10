@@ -4,7 +4,6 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -27,7 +26,6 @@ import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentCut
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Key
-import androidx.compose.material.icons.filled.Subtitles
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.Button
@@ -49,7 +47,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -79,6 +76,9 @@ import com.example.ui.theme.VnixCoralContainer
 import com.example.ui.theme.VnixCyan
 import com.example.ui.theme.VnixEmerald
 import com.example.ui.theme.VnixPrimary
+import kotlinx.serialization.json.Json
+
+private val aiScreenJson = Json { ignoreUnknownKeys = true }
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -88,9 +88,8 @@ fun AiLabScreen(
     onSelectClip: (String) -> Unit,
     onSaveAiConfig: (provider: AiProvider, groqKey: String, geminiKey: String) -> Unit,
     onClearAiKey: (AiProvider) -> Unit,
-    onAnalyzeClipWithAi: (clipId: String, languageTag: String, maxWordsPerCaption: Int) -> Unit,
+    onAnalyzeClipWithAi: (clipId: String) -> Unit,
     onApplyTitleToClip: (clipId: String, title: String) -> Unit,
-    onApplyCaptionsToClip: (clipId: String, captions: List<CaptionSegment>) -> Unit,
     onOpenClipInEditor: (clipId: String) -> Unit,
     onCopyHashtagsFeedback: (String) -> Unit,
     onGoToAnalysis: () -> Unit,
@@ -105,6 +104,13 @@ fun AiLabScreen(
     val selectedClip = remember(videoClips, uiState.activeClipId) {
         videoClips.firstOrNull { it.id == uiState.activeClipId } ?: videoClips.firstOrNull()
     }
+    val clipCaptions = remember(selectedClip?.captionsJson) {
+        val raw = selectedClip?.captionsJson
+        if (raw.isNullOrBlank()) emptyList()
+        else runCatching { aiScreenJson.decodeFromString<List<CaptionSegment>>(raw) }
+            .getOrDefault(emptyList())
+            .filter { it.text.isNotBlank() }
+    }
 
     var selectedProvider by remember(uiState.settings.aiProvider) {
         mutableStateOf(uiState.settings.aiProvider)
@@ -116,11 +122,8 @@ fun AiLabScreen(
         mutableStateOf(uiState.settings.geminiApiKey)
     }
     var showKey by remember { mutableStateOf(false) }
-
     var videoMenuExpanded by remember { mutableStateOf(false) }
     var clipMenuExpanded by remember { mutableStateOf(false) }
-    var languageTag by remember { mutableStateOf("pt") }
-    var maxWordsPerCaption by remember { mutableIntStateOf(3) }
 
     val currentKeyDraft = when (selectedProvider) {
         AiProvider.GROQ -> groqKeyDraft
@@ -168,7 +171,7 @@ fun AiLabScreen(
                                 modifier = Modifier.size(20.dp)
                             )
                             Text(
-                                text = "Chave da API (Teste de IA)",
+                                text = "Chave da API (Modo IA)",
                                 style = MaterialTheme.typography.titleLarge
                             )
                         }
@@ -179,7 +182,7 @@ fun AiLabScreen(
                     }
 
                     Text(
-                        text = "Área exclusiva para testar clipes com sua própria chave gratuita. A análise normal continua 100% offline na aba Análise.",
+                        text = "Você corta o clipe e coloca as legendas no Editor. Aqui a IA lê tudo e gera o melhor título, melhores # e a nota de viralização.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -208,11 +211,7 @@ fun AiLabScreen(
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text(
-                            text = if (selectedProvider == AiProvider.GROQ) {
-                                "Recomendado para áudio + legendas sincronizadas: crie sua chave grátis em ${selectedProvider.hintUrl} (usa Whisper + Llama)."
-                            } else {
-                                "Alternativa do Google: crie sua chave grátis em ${selectedProvider.hintUrl} (usa Gemini Flash direto no áudio)."
-                            },
+                            text = "Chave grátis em ${selectedProvider.hintUrl} • escolha automática do melhor modelo liberado na sua chave.",
                             style = MaterialTheme.typography.labelSmall,
                             color = VnixCyan,
                             modifier = Modifier.padding(10.dp)
@@ -229,9 +228,7 @@ fun AiLabScreen(
                         },
                         label = { Text("Sua Chave (${selectedProvider.label})") },
                         placeholder = {
-                            Text(
-                                if (selectedProvider == AiProvider.GROQ) "gsk_..." else "AIza..."
-                            )
+                            Text(if (selectedProvider == AiProvider.GROQ) "gsk_..." else "AIza...")
                         },
                         singleLine = true,
                         visualTransformation = if (showKey) VisualTransformation.None else PasswordVisualTransformation(),
@@ -288,7 +285,7 @@ fun AiLabScreen(
             }
         }
 
-        // Card 2: Select Clip to Evaluate with AI
+        // Card 2: Select Clip to Evaluate
         item {
             Card(
                 shape = RoundedCornerShape(16.dp),
@@ -301,13 +298,13 @@ fun AiLabScreen(
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     Text(
-                        text = "Enviar Clipe para a IA Testar",
+                        text = "Escolher Clipe para Avaliar",
                         style = MaterialTheme.typography.titleLarge
                     )
 
                     if (uiState.videos.isEmpty()) {
                         Text(
-                            text = "Nenhum vídeo importado ainda. Importe um vídeo e execute a Análise normal para escolher um clipe aqui.",
+                            text = "Nenhum vídeo importado ainda. Importe um vídeo e crie clipes na Análise ou Editor.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -353,7 +350,7 @@ fun AiLabScreen(
 
                         if (videoClips.isEmpty()) {
                             Text(
-                                text = "Este vídeo ainda não tem clipes cortados. Rode a Análise normal primeiro para gerar os momentos.",
+                                text = "Este vídeo ainda não tem clipes. Rode a Análise normal ou crie um corte no Editor primeiro.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -402,28 +399,33 @@ fun AiLabScreen(
                                 }
                             }
 
-                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Text("Idioma da Fala & Legendas", style = MaterialTheme.typography.bodySmall)
-                                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    listOf("pt" to "Português", "en" to "English", "es" to "Español").forEach { (code, label) ->
-                                        FilterChip(
-                                            selected = languageTag == code,
-                                            onClick = { languageTag = code },
-                                            label = { Text(label) }
-                                        )
-                                    }
+                            if (selectedClip != null) {
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    MetricChip(
+                                        label = "${"%.1f".format(selectedClip.durationSec)}s",
+                                        accentColor = VnixCyan
+                                    )
+                                    MetricChip(
+                                        label = if (clipCaptions.isNotEmpty()) {
+                                            "${clipCaptions.size} legendas no clipe"
+                                        } else {
+                                            "Sem legendas ainda"
+                                        },
+                                        accentColor = if (clipCaptions.isNotEmpty()) VnixEmerald else VnixAmber
+                                    )
                                 }
-                            }
 
-                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Text("Palavras por Bloco de Legenda", style = MaterialTheme.typography.bodySmall)
-                                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    listOf(2, 3, 4).forEach { count ->
-                                        FilterChip(
-                                            selected = maxWordsPerCaption == count,
-                                            onClick = { maxWordsPerCaption = count },
-                                            label = { Text("$count palavras") }
-                                        )
+                                if (clipCaptions.isEmpty()) {
+                                    OutlinedButton(
+                                        onClick = { onOpenClipInEditor(selectedClip.id) },
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Icon(Icons.Filled.ContentCut, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("Colocar Legendas no Editor Antes (Opcional)")
                                     }
                                 }
                             }
@@ -432,7 +434,7 @@ fun AiLabScreen(
                                 onClick = {
                                     val clip = selectedClip ?: return@Button
                                     onSaveAiConfig(selectedProvider, groqKeyDraft, geminiKeyDraft)
-                                    onAnalyzeClipWithAi(clip.id, languageTag, maxWordsPerCaption)
+                                    onAnalyzeClipWithAi(clip.id)
                                 },
                                 enabled = selectedClip != null && !aiState.isLoading,
                                 modifier = Modifier
@@ -442,8 +444,8 @@ fun AiLabScreen(
                                 Icon(Icons.Filled.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(Modifier.width(8.dp))
                                 Text(
-                                    if (aiState.isLoading) "Analisando com IA..."
-                                    else "Avaliar Clipe + Títulos + Legendas"
+                                    if (aiState.isLoading) "Analisando clipe..."
+                                    else "Gerar Melhor Título, # e Nota Viral"
                                 )
                             }
 
@@ -488,7 +490,7 @@ fun AiLabScreen(
             }
         }
 
-        // Card 3+: AI Analysis Results
+        // Card 3: Virality Score
         if (aiResult != null) {
             item {
                 val scoreColor = when {
@@ -512,7 +514,7 @@ fun AiLabScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = "Avaliação do Momento",
+                                text = "Nota de Viralização",
                                 style = MaterialTheme.typography.titleLarge,
                                 modifier = Modifier.weight(1f)
                             )
@@ -531,9 +533,15 @@ fun AiLabScreen(
                             }
                         }
 
-                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
                             MetricChip(aiResult.providerLabel, accentColor = VnixCyan)
                             MetricChip(aiResult.clipTitle, accentColor = VnixPrimary)
+                            if (aiResult.usedCaptionsCount > 0) {
+                                MetricChip("${aiResult.usedCaptionsCount} falas lidas", accentColor = VnixEmerald)
+                            }
                         }
 
                         Text(
@@ -543,7 +551,7 @@ fun AiLabScreen(
 
                         if (aiResult.improvementTips.isNotEmpty()) {
                             Text(
-                                text = "Como deixar o momento ainda melhor:",
+                                text = "Dicas para viralizar mais:",
                                 style = MaterialTheme.typography.titleSmall,
                                 color = VnixCyan
                             )
@@ -561,10 +569,11 @@ fun AiLabScreen(
                 }
             }
 
+            // Card 4: Best Title + Alternatives
             item {
                 Card(
                     shape = RoundedCornerShape(16.dp),
-                    border = BorderStroke(1.dp, VnixBorder),
+                    border = BorderStroke(1.dp, VnixCyan.copy(alpha = 0.4f)),
                     colors = CardDefaults.cardColors(containerColor = VnixCard),
                     modifier = Modifier.fillMaxWidth()
                 ) {
@@ -573,33 +582,80 @@ fun AiLabScreen(
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         Text(
-                            text = "Sugestões de Título",
+                            text = "Melhor Título Escolhido pela IA",
                             style = MaterialTheme.typography.titleMedium
                         )
-                        aiResult.suggestedTitles.forEachIndexed { idx, title ->
+
+                        Surface(
+                            color = VnixCyan.copy(alpha = 0.12f),
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, VnixCyan.copy(alpha = 0.45f)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
                             Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(VnixCardSoft)
-                                    .border(1.dp, VnixBorder, RoundedCornerShape(10.dp))
-                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                modifier = Modifier.padding(12.dp),
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Text(
-                                    text = title,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    fontWeight = FontWeight.Medium,
-                                    modifier = Modifier.weight(1f)
-                                )
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    Text(
+                                        text = "RECOMENDADO #1",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = VnixCyan,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    Text(
+                                        text = aiResult.bestTitle,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
                                 Spacer(Modifier.width(8.dp))
-                                OutlinedButton(
-                                    onClick = { onApplyTitleToClip(aiResult.clipId, title) },
-                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                                    modifier = Modifier.testTag("ai_apply_title_$idx")
+                                Button(
+                                    onClick = { onApplyTitleToClip(aiResult.clipId, aiResult.bestTitle) },
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                    modifier = Modifier.testTag("ai_apply_best_title_button")
                                 ) {
                                     Text("Usar")
+                                }
+                            }
+                        }
+
+                        val others = aiResult.suggestedTitles.filter { it != aiResult.bestTitle }
+                        if (others.isNotEmpty()) {
+                            Text(
+                                text = "Outras opções:",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            others.forEachIndexed { idx, title ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(VnixCardSoft)
+                                        .border(1.dp, VnixBorder, RoundedCornerShape(10.dp))
+                                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = title,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.Medium,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Spacer(Modifier.width(8.dp))
+                                    OutlinedButton(
+                                        onClick = { onApplyTitleToClip(aiResult.clipId, title) },
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                        modifier = Modifier.testTag("ai_apply_title_$idx")
+                                    ) {
+                                        Text("Usar")
+                                    }
                                 }
                             }
                         }
@@ -607,6 +663,7 @@ fun AiLabScreen(
                 }
             }
 
+            // Card 5: Best Hashtags (#) + Post Caption
             item {
                 Card(
                     shape = RoundedCornerShape(16.dp),
@@ -619,7 +676,7 @@ fun AiLabScreen(
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         Text(
-                            text = "Descrição & Hashtags",
+                            text = "Melhores Hashtags (#) & Descrição",
                             style = MaterialTheme.typography.titleMedium
                         )
                         if (aiResult.suggestedPostCaption.isNotBlank()) {
@@ -639,7 +696,7 @@ fun AiLabScreen(
                                 }
                             }
                         }
-                        OutlinedButton(
+                        Button(
                             onClick = {
                                 val combined = buildString {
                                     if (aiResult.suggestedPostCaption.isNotBlank()) {
@@ -649,7 +706,7 @@ fun AiLabScreen(
                                     append(aiResult.hashtags.joinToString(" "))
                                 }.trim()
                                 clipboard.setText(AnnotatedString(combined))
-                                onCopyHashtagsFeedback("Legenda e hashtags copiadas!")
+                                onCopyHashtagsFeedback("Descrição e # copiadas!")
                             },
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -657,107 +714,8 @@ fun AiLabScreen(
                         ) {
                             Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(8.dp))
-                            Text("Copiar Descrição + Hashtags")
+                            Text("Copiar Descrição + Hashtags (#)")
                         }
-                    }
-                }
-            }
-
-            item {
-                Card(
-                    shape = RoundedCornerShape(16.dp),
-                    border = BorderStroke(1.dp, VnixBorder),
-                    colors = CardDefaults.cardColors(containerColor = VnixCard),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(
-                        modifier = Modifier.padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = "Legendas Geradas pela IA",
-                                style = MaterialTheme.typography.titleMedium
-                            )
-                            MetricChip(
-                                label = "${aiResult.captions.size} trechos",
-                                accentColor = VnixEmerald
-                            )
-                        }
-
-                        if (aiResult.transcriptText.isNotBlank()) {
-                            Surface(
-                                color = VnixBg,
-                                shape = RoundedCornerShape(10.dp),
-                                border = BorderStroke(1.dp, VnixBorder),
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Text(
-                                    text = "\"${aiResult.transcriptText}\"",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.padding(10.dp)
-                                )
-                            }
-                        }
-
-                        if (aiResult.captions.isEmpty()) {
-                            Text(
-                                text = "Nenhuma fala com timestamp foi detectada neste clipe.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        } else {
-                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                aiResult.captions.take(12).forEach { seg ->
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clip(RoundedCornerShape(8.dp))
-                                            .background(VnixCardSoft)
-                                            .padding(horizontal = 10.dp, vertical = 6.dp),
-                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Text(
-                                            text = "${formatDurationSec(seg.startSec)}–${formatDurationSec(seg.endSec)}",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = VnixCyan
-                                        )
-                                        Text(
-                                            text = seg.text,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.weight(1f)
-                                        )
-                                    }
-                                }
-                                if (aiResult.captions.size > 12) {
-                                    Text(
-                                        text = "+ ${aiResult.captions.size - 12} trechos adicionais...",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                            }
-
-                            Button(
-                                onClick = { onApplyCaptionsToClip(aiResult.clipId, aiResult.captions) },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .testTag("ai_apply_captions_button")
-                            ) {
-                                Icon(Icons.Filled.Subtitles, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(8.dp))
-                                Text("Aplicar Legendas no Clipe")
-                            }
-                        }
-
                         OutlinedButton(
                             onClick = { onOpenClipInEditor(aiResult.clipId) },
                             modifier = Modifier

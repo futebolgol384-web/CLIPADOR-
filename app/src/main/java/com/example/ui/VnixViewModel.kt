@@ -812,11 +812,7 @@ class VnixViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun analyzeClipWithAi(
-        clipId: String,
-        languageTag: String = "pt",
-        maxWordsPerCaption: Int = 3
-    ) {
+    fun analyzeClipWithAi(clipId: String) {
         val clip = uiState.value.clips.firstOrNull { it.id == clipId } ?: run {
             emitToast("Selecione um clipe válido para testar na IA.", isError = true)
             return
@@ -842,21 +838,19 @@ class VnixViewModel(application: Application) : AndroidViewModel(application) {
             aiLabStateFlow.update {
                 it.copy(
                     isLoading = true,
-                    statusMessage = "Preparando áudio do clipe...",
+                    statusMessage = "Lendo legendas e dados do clipe...",
                     errorMessage = null
                 )
             }
 
             try {
+                val existingCaptions = repository.decodeCaptions(clip.captionsJson)
                 val res = CloudAiClipAdvisor.analyzeClipWithCloudAi(
-                    context = getApplication(),
                     provider = provider,
                     apiKey = apiKey,
                     video = video,
                     clip = clip,
-                    languageTag = languageTag,
-                    maxWordsPerCaption = maxWordsPerCaption,
-                    silenceDb = settings.silenceDb,
+                    clipCaptions = existingCaptions,
                     onProgress = { msg ->
                         aiLabStateFlow.update { state -> state.copy(statusMessage = msg) }
                     }
@@ -867,7 +861,7 @@ class VnixViewModel(application: Application) : AndroidViewModel(application) {
                     errorMessage = null,
                     result = res
                 )
-                emitToast("Análise da IA concluída (Nota ${res.viralScore}/100)!")
+                emitToast("Nota de viralização: ${res.viralScore}/100!")
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
                 val msg = t.message ?: "Falha ao consultar a API de IA."
@@ -896,30 +890,6 @@ class VnixViewModel(application: Application) : AndroidViewModel(application) {
                 } else cur
             }
             emitToast("Título \"$cleanTitle\" aplicado no clipe!")
-        }
-    }
-
-    fun applyAiCaptionsToClip(clipId: String, captions: List<CaptionSegment>) {
-        if (captions.isEmpty()) {
-            emitToast("Nenhuma legenda gerada pela IA para aplicar.", isError = true)
-            return
-        }
-        viewModelScope.launch(Dispatchers.IO) {
-            val existing = repository.getClip(clipId) ?: return@launch
-            val dur = (existing.endSec - existing.startSec).coerceAtLeast(0.5f)
-            val clamped = CaptionStyleHelper.clampSegments(captions, dur)
-            val currentStyle = repository.decodeCaptionStyle(existing.captionStyleJson)
-            val enabledStyle = currentStyle.copy(enabled = true)
-            repository.saveClip(
-                existing.copy(
-                    captionsJson = repository.encodeCaptions(clamped),
-                    captionStyleJson = repository.encodeCaptionStyle(enabledStyle)
-                )
-            )
-            withContext(Dispatchers.Main) {
-                selectClip(existing.id)
-            }
-            emitToast("${clamped.size} legendas da IA aplicadas e ativadas no clipe!")
         }
     }
 

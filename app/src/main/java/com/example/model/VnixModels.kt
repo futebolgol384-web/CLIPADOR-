@@ -135,11 +135,11 @@ data class AiLabAnalysisResult(
     val viralScore: Int,
     val verdictSummary: String,
     val improvementTips: List<String>,
+    val bestTitle: String,
     val suggestedTitles: List<String>,
     val suggestedPostCaption: String,
     val hashtags: List<String>,
-    val transcriptText: String,
-    val captions: List<CaptionSegment>
+    val usedCaptionsCount: Int
 )
 
 data class StudioSettings(

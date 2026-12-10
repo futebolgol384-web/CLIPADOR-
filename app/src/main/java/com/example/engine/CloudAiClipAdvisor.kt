@@ -1,20 +1,14 @@
 package com.example.engine
 
-import android.content.Context
-import android.net.Uri
-import android.util.Base64
 import com.example.data.ClipEntity
 import com.example.data.VideoEntity
-import com.example.media.MediaProbe
 import com.example.model.AiLabAnalysisResult
 import com.example.model.AiProvider
 import com.example.model.CaptionSegment
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
@@ -26,96 +20,19 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
-import java.io.BufferedOutputStream
-import java.io.DataOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
-import java.util.UUID
 
 /**
- * Cloud AI test engine driven strictly by end-user provided API keys (Groq or Google Gemini).
- * Extracts the clip's 16kHz mono WAV audio locally, runs speech transcription with timestamps,
- * and asks the LLM for moment evaluation, viral title ideas, post captions, and hashtags.
+ * Lightweight cloud AI evaluator driven by end-user API keys (Groq or Google Gemini).
+ * Uses the clip's existing captions (created by the user), title, duration, and local signal
+ * indicators to recommend the best viral title, best hashtags (#), and a virality score.
  */
 object CloudAiClipAdvisor {
 
     private val json = Json {
         ignoreUnknownKeys = true
         isLenient = true
-    }
-
-    @Serializable
-    private data class WhisperWord(
-        val word: String = "",
-        val start: Float = 0f,
-        val end: Float = 0f
-    )
-
-    @Serializable
-    private data class WhisperSegment(
-        val start: Float = 0f,
-        val end: Float = 0f,
-        val text: String = ""
-    )
-
-    @Serializable
-    private data class WhisperVerboseResponse(
-        val text: String = "",
-        val words: List<WhisperWord> = emptyList(),
-        val segments: List<WhisperSegment> = emptyList()
-    )
-
-    suspend fun analyzeClipWithCloudAi(
-        context: Context,
-        provider: AiProvider,
-        apiKey: String,
-        video: VideoEntity,
-        clip: ClipEntity,
-        languageTag: String = "pt",
-        maxWordsPerCaption: Int = 3,
-        silenceDb: Int = -34,
-        onProgress: (String) -> Unit = {}
-    ): AiLabAnalysisResult = withContext(Dispatchers.IO) {
-        val cleanKey = apiKey.trim()
-        require(cleanKey.isNotEmpty()) {
-            "Cole sua chave da API (${provider.label}) na parte superior antes de testar."
-        }
-        if (MediaProbe.isAdaptiveStreamUrl(video.uriString)) {
-            throw IllegalStateException("Links de stream ao vivo (.m3u8/.mpd) ainda não suportam extração de áudio para a IA. Use um vídeo MP4 importado.")
-        }
-
-        val clipDur = (clip.endSec - clip.startSec).coerceAtLeast(0.5f)
-        onProgress("Extraindo áudio do clipe (${"%.1f".format(clipDur)}s)...")
-        val wavBytes = CaptionTools.extractClipWavBytes(
-            context = context,
-            uri = Uri.parse(video.uriString),
-            clipStartSec = clip.startSec,
-            clipEndSec = clip.endSec,
-            silenceDb = silenceDb
-        )
-
-        return@withContext when (provider) {
-            AiProvider.GROQ -> runGroqPipeline(
-                apiKey = cleanKey,
-                video = video,
-                clip = clip,
-                clipDur = clipDur,
-                wavBytes = wavBytes,
-                languageTag = languageTag,
-                maxWordsPerCaption = maxWordsPerCaption,
-                onProgress = onProgress
-            )
-            AiProvider.GEMINI -> runGeminiPipeline(
-                apiKey = cleanKey,
-                video = video,
-                clip = clip,
-                clipDur = clipDur,
-                wavBytes = wavBytes,
-                languageTag = languageTag,
-                maxWordsPerCaption = maxWordsPerCaption,
-                onProgress = onProgress
-            )
-        }
     }
 
     private class CloudHttpException(
@@ -142,68 +59,62 @@ object CloudAiClipAdvisor {
         "gemini-2.5-flash"
     )
 
-    private fun runGroqPipeline(
+    suspend fun analyzeClipWithCloudAi(
+        provider: AiProvider,
         apiKey: String,
         video: VideoEntity,
         clip: ClipEntity,
-        clipDur: Float,
-        wavBytes: ByteArray?,
-        languageTag: String,
-        maxWordsPerCaption: Int,
-        onProgress: (String) -> Unit
-    ): AiLabAnalysisResult {
-        var transcriptText = ""
-        var captions = emptyList<CaptionSegment>()
-        var usedWhisperModel = ""
-
-        if (wavBytes != null && wavBytes.size > 44) {
-            onProgress("Transcrevendo fala com Whisper (Groq)...")
-            val whisperCandidates = listOf("whisper-large-v3-turbo", "whisper-large-v3")
-            var whisperJson: String? = null
-            var lastWhisperErr: Throwable? = null
-            for (wModel in whisperCandidates) {
-                try {
-                    whisperJson = postGroqWhisperMultipart(
-                        apiKey = apiKey,
-                        wavBytes = wavBytes,
-                        languageTag = languageTag,
-                        model = wModel
-                    )
-                    usedWhisperModel = wModel
-                    break
-                } catch (e: CloudHttpException) {
-                    lastWhisperErr = e
-                    if (!isModelUnavailableError(e)) throw e
-                }
-            }
-            val finalWhisper = whisperJson ?: throw (lastWhisperErr ?: IllegalStateException("Falha no Whisper."))
-            val parsed = parseWhisperVerboseJsonToCaptions(
-                rawJson = finalWhisper,
-                clipDurationSec = clipDur,
-                maxWordsPerChunk = maxWordsPerCaption
-            )
-            transcriptText = parsed.first
-            captions = parsed.second
+        clipCaptions: List<CaptionSegment>,
+        onProgress: (String) -> Unit = {}
+    ): AiLabAnalysisResult = withContext(Dispatchers.IO) {
+        val cleanKey = apiKey.trim()
+        require(cleanKey.isNotEmpty()) {
+            "Cole sua chave da API (${provider.label}) antes de testar."
         }
 
-        onProgress("Consultando modelos disponíveis na Groq...")
-        val chatModels = resolveGroqChatModels(apiKey)
+        val activeCaptions = clipCaptions.filter { it.text.isNotBlank() }
+        val clipDur = (clip.endSec - clip.startSec).coerceAtLeast(0.5f)
         val prompt = buildEditorialPrompt(
             video = video,
             clip = clip,
             clipDur = clipDur,
-            transcriptText = transcriptText,
-            includeTimedCaptions = false,
-            languageTag = languageTag,
-            maxWordsPerCaption = maxWordsPerCaption
+            captions = activeCaptions
         )
+
+        return@withContext when (provider) {
+            AiProvider.GROQ -> runGroqTextPipeline(
+                apiKey = cleanKey,
+                clip = clip,
+                prompt = prompt,
+                usedCaptionsCount = activeCaptions.size,
+                onProgress = onProgress
+            )
+            AiProvider.GEMINI -> runGeminiTextPipeline(
+                apiKey = cleanKey,
+                clip = clip,
+                prompt = prompt,
+                usedCaptionsCount = activeCaptions.size,
+                onProgress = onProgress
+            )
+        }
+    }
+
+    private fun runGroqTextPipeline(
+        apiKey: String,
+        clip: ClipEntity,
+        prompt: String,
+        usedCaptionsCount: Int,
+        onProgress: (String) -> Unit
+    ): AiLabAnalysisResult {
+        onProgress("Consultando modelos disponíveis na Groq...")
+        val chatModels = resolveGroqChatModels(apiKey)
 
         var rawChatResponse: String? = null
         var usedChatModel = chatModels.first()
         var lastChatErr: Throwable? = null
 
         for (modelId in chatModels) {
-            onProgress("Avaliando momento ($modelId)...")
+            onProgress("Gerando nota, título e # ($modelId)...")
             try {
                 rawChatResponse = callGroqChatWithJsonFallback(
                     apiKey = apiKey,
@@ -222,17 +133,95 @@ object CloudAiClipAdvisor {
         val finalRaw = rawChatResponse
             ?: throw (lastChatErr ?: IllegalStateException("Nenhum modelo de texto disponível na sua conta Groq."))
         val contentJson = extractOpenAiChoiceContent(finalRaw)
-        val label = if (usedWhisperModel.isNotEmpty()) {
-            "Groq • $usedChatModel"
-        } else {
-            "Groq • $usedChatModel"
-        }
         return parseEditorialReviewJson(
             rawJson = contentJson,
             clip = clip,
-            providerLabel = label,
-            fallbackTranscript = transcriptText,
-            overrideCaptions = captions
+            providerLabel = "Groq • $usedChatModel",
+            usedCaptionsCount = usedCaptionsCount
+        )
+    }
+
+    private fun runGeminiTextPipeline(
+        apiKey: String,
+        clip: ClipEntity,
+        prompt: String,
+        usedCaptionsCount: Int,
+        onProgress: (String) -> Unit
+    ): AiLabAnalysisResult {
+        onProgress("Consultando modelos disponíveis no Gemini...")
+        val geminiModels = resolveGeminiModels(apiKey)
+
+        val requestBodyJson = buildJsonObject {
+            put("contents", buildJsonArray {
+                add(buildJsonObject {
+                    put("parts", buildJsonArray {
+                        add(buildJsonObject { put("text", prompt) })
+                    })
+                })
+            })
+            put("generationConfig", buildJsonObject {
+                put("temperature", 0.4)
+                put("responseMimeType", "application/json")
+            })
+        }.toString()
+
+        val requestBodyPlain = buildJsonObject {
+            put("contents", buildJsonArray {
+                add(buildJsonObject {
+                    put("parts", buildJsonArray {
+                        add(buildJsonObject { put("text", prompt) })
+                    })
+                })
+            })
+            put("generationConfig", buildJsonObject {
+                put("temperature", 0.4)
+            })
+        }.toString()
+
+        var rawResponse: String? = null
+        var usedModel = geminiModels.first()
+        var lastErr: Throwable? = null
+
+        for (modelId in geminiModels) {
+            onProgress("Gerando nota, título e # ($modelId)...")
+            try {
+                rawResponse = try {
+                    postJson(
+                        urlStr = "https://generativelanguage.googleapis.com/v1beta/models/$modelId:generateContent",
+                        headers = mapOf("x-goog-api-key" to apiKey),
+                        bodyJson = requestBodyJson,
+                        providerName = "Gemini"
+                    )
+                } catch (e: CloudHttpException) {
+                    val lower = e.rawBody.lowercase()
+                    if (e.httpCode == 400 && (lower.contains("responsemimetype") || lower.contains("json"))) {
+                        postJson(
+                            urlStr = "https://generativelanguage.googleapis.com/v1beta/models/$modelId:generateContent",
+                            headers = mapOf("x-goog-api-key" to apiKey),
+                            bodyJson = requestBodyPlain,
+                            providerName = "Gemini"
+                        )
+                    } else {
+                        throw e
+                    }
+                }
+                usedModel = modelId
+                break
+            } catch (e: CloudHttpException) {
+                lastErr = e
+                if (isModelUnavailableError(e)) continue
+                throw e
+            }
+        }
+
+        val finalRaw = rawResponse
+            ?: throw (lastErr ?: IllegalStateException("Nenhum modelo Gemini disponível para esta chave."))
+        val contentJson = extractGeminiCandidateText(finalRaw)
+        return parseEditorialReviewJson(
+            rawJson = contentJson,
+            clip = clip,
+            providerLabel = "Gemini • $usedModel",
+            usedCaptionsCount = usedCaptionsCount
         )
     }
 
@@ -243,7 +232,7 @@ object CloudAiClipAdvisor {
     ): String {
         fun buildBody(useJsonMode: Boolean): String = buildJsonObject {
             put("model", modelId)
-            put("temperature", 0.4)
+            put("temperature", 0.45)
             if (useJsonMode) {
                 put("response_format", buildJsonObject { put("type", "json_object") })
             }
@@ -252,7 +241,7 @@ object CloudAiClipAdvisor {
                     put("role", "system")
                     put(
                         "content",
-                        "Você é um editor especialista em Shorts, TikTok e Reels. Responda APENAS com um objeto JSON válido, sem texto extra nem markdown."
+                        "Você é um estrategista viral especialista em Shorts, TikTok e Reels. Responda APENAS com um objeto JSON válido."
                     )
                 })
                 add(buildJsonObject {
@@ -329,121 +318,6 @@ object CloudAiClipAdvisor {
         return ordered
     }
 
-    private fun runGeminiPipeline(
-        apiKey: String,
-        video: VideoEntity,
-        clip: ClipEntity,
-        clipDur: Float,
-        wavBytes: ByteArray?,
-        languageTag: String,
-        maxWordsPerCaption: Int,
-        onProgress: (String) -> Unit
-    ): AiLabAnalysisResult {
-        val hasAudioPayload = wavBytes != null && wavBytes.size > 44
-        onProgress("Consultando modelos disponíveis no Gemini...")
-        val geminiModels = resolveGeminiModels(apiKey)
-
-        onProgress(
-            if (hasAudioPayload) "Ouvindo áudio e analisando momento no Gemini..."
-            else "Analisando metadados do clipe no Gemini..."
-        )
-        val prompt = buildEditorialPrompt(
-            video = video,
-            clip = clip,
-            clipDur = clipDur,
-            transcriptText = "",
-            includeTimedCaptions = hasAudioPayload,
-            languageTag = languageTag,
-            maxWordsPerCaption = maxWordsPerCaption
-        )
-
-        val partsJson = buildJsonArray {
-            if (hasAudioPayload) {
-                val base64Audio = Base64.encodeToString(wavBytes, Base64.NO_WRAP)
-                add(buildJsonObject {
-                    put("inline_data", buildJsonObject {
-                        put("mime_type", "audio/wav")
-                        put("data", base64Audio)
-                    })
-                })
-            }
-            add(buildJsonObject {
-                put("text", prompt)
-            })
-        }
-
-        val requestBodyJson = buildJsonObject {
-            put("contents", buildJsonArray {
-                add(buildJsonObject {
-                    put("parts", partsJson)
-                })
-            })
-            put("generationConfig", buildJsonObject {
-                put("temperature", 0.3)
-                put("responseMimeType", "application/json")
-            })
-        }.toString()
-
-        val requestBodyPlain = buildJsonObject {
-            put("contents", buildJsonArray {
-                add(buildJsonObject {
-                    put("parts", partsJson)
-                })
-            })
-            put("generationConfig", buildJsonObject {
-                put("temperature", 0.3)
-            })
-        }.toString()
-
-        var rawResponse: String? = null
-        var usedModel = geminiModels.first()
-        var lastErr: Throwable? = null
-
-        for (modelId in geminiModels) {
-            onProgress("Testando modelo $modelId...")
-            try {
-                rawResponse = try {
-                    postJson(
-                        urlStr = "https://generativelanguage.googleapis.com/v1beta/models/$modelId:generateContent",
-                        headers = mapOf("x-goog-api-key" to apiKey),
-                        bodyJson = requestBodyJson,
-                        providerName = "Gemini"
-                    )
-                } catch (e: CloudHttpException) {
-                    val lower = e.rawBody.lowercase()
-                    if (e.httpCode == 400 && (lower.contains("responsemimetype") || lower.contains("json"))) {
-                        postJson(
-                            urlStr = "https://generativelanguage.googleapis.com/v1beta/models/$modelId:generateContent",
-                            headers = mapOf("x-goog-api-key" to apiKey),
-                            bodyJson = requestBodyPlain,
-                            providerName = "Gemini"
-                        )
-                    } else {
-                        throw e
-                    }
-                }
-                usedModel = modelId
-                break
-            } catch (e: CloudHttpException) {
-                lastErr = e
-                if (isModelUnavailableError(e)) continue
-                throw e
-            }
-        }
-
-        val finalRaw = rawResponse
-            ?: throw (lastErr ?: IllegalStateException("Nenhum modelo Gemini disponível para esta chave."))
-        val contentJson = extractGeminiCandidateText(finalRaw)
-        return parseEditorialReviewJson(
-            rawJson = contentJson,
-            clip = clip,
-            providerLabel = "Gemini • $usedModel",
-            fallbackTranscript = "",
-            overrideCaptions = emptyList(),
-            clipDurationSec = clipDur
-        )
-    }
-
     private fun resolveGeminiModels(apiKey: String): List<String> {
         val raw = runCatching {
             getJson(
@@ -488,7 +362,6 @@ object CloudAiClipAdvisor {
         filtered.forEach { id ->
             if (id !in ordered) ordered.add(id)
         }
-        // Always keep fallback candidates at the end in case /v1beta/models omits newer aliases
         FALLBACK_GEMINI_MODELS.forEach { pref ->
             if (pref !in ordered) ordered.add(pref)
         }
@@ -512,142 +385,51 @@ object CloudAiClipAdvisor {
         video: VideoEntity,
         clip: ClipEntity,
         clipDur: Float,
-        transcriptText: String,
-        includeTimedCaptions: Boolean,
-        languageTag: String,
-        maxWordsPerCaption: Int
+        captions: List<CaptionSegment>
     ): String {
-        val audioCue = if (clip.audioEnergy > 0 || clip.visualMotion > 0) {
-            "Indicadores locais: Energia de áudio ${clip.audioEnergy}/100, Picos ${clip.audioPeaks}, Fala ativa ${clip.activeAudioPct}%, Movimento visual ${clip.visualMotion}/100, Cortes de cena ${clip.sceneActivity}."
-        } else {
-            "Clipe manual de ${"%.1f".format(clipDur)} segundos."
+        val signalInfo = buildString {
+            append("Vídeo de origem: \"${video.name}\"\n")
+            append("Clipe atual: \"${clip.title}\" (${"%.1f".format(clipDur)}s)\n")
+            if (clip.audioEnergy > 0 || clip.visualMotion > 0) {
+                append("Indicadores locais: Energia de áudio ${clip.audioEnergy}/100, Picos ${clip.audioPeaks}, Fala ativa ${clip.activeAudioPct}%, Movimento ${clip.visualMotion}/100, Cortes de cena ${clip.sceneActivity}.\n")
+            }
+            if (clip.reason.isNotBlank()) {
+                append("Resumo do corte: ${clip.reason}\n")
+            }
         }
-        val transcriptSection = if (transcriptText.isNotBlank()) {
-            "Transcrição exata da fala neste clipe:\n\"\"\"$transcriptText\"\"\""
-        } else if (includeTimedCaptions) {
-            "Ouça atentamente o áudio anexado deste clipe de ${"%.1f".format(clipDur)} segundos."
+
+        val captionsBlock = if (captions.isNotEmpty()) {
+            val joined = captions.joinToString("\n") { seg ->
+                "- [${"%.1f".format(seg.startSec)}s–${"%.1f".format(seg.endSec)}s] ${seg.text}"
+            }
+            "Legendas colocadas pelo criador no clipe:\n$joined"
         } else {
-            "Clipe sem fala detectada no áudio; avalie pelo título atual (${clip.title}) e energia/movimento."
+            "O criador ainda não escreveu legendas neste clipe. Avalie pelo título, duração e indicadores acima."
         }
-        val captionSchema = if (includeTimedCaptions) {
-            """
-            "transcriptText": "transcrição completa do que foi falado (ou vazio se não houver fala)",
-            "captions": [
-              {"startSec": 0.2, "endSec": 1.4, "text": "frase curta com até $maxWordsPerCaption palavras"}
-            ],
-            """.trimIndent()
-        } else ""
 
         return """
-            Você está analisando UM CLIPE curto (${"%.1f".format(clipDur)}s, de ${"%.1f".format(clip.startSec)}s até ${"%.1f".format(clip.endSec)}s) retirado do vídeo "${video.name}".
-            Título atual do clipe: "${clip.title}"
-            Idioma principal: $languageTag
-            $audioCue
-            $transcriptSection
+            $signalInfo
+            $captionsBlock
 
-            Avalie se esse momento tem potencial para viralizar em Shorts/TikTok/Reels e como deixá-lo ainda melhor.
-            Retorne EXATAMENTE um JSON neste formato (responda em Português do Brasil):
+            Com base nesse clipe, avalie o potencial de viralização para Shorts, TikTok e Reels, escolha o MELHOR título possível, dê mais opções de título e escolha as melhores hashtags (#).
+            Responda em Português do Brasil EXATAMENTE neste formato JSON:
             {
               "viralScore": 0 a 100 (inteiro),
-              "verdictSummary": "Resumo direto de 2 frases explicando por que o momento funciona ou o que falta para prender atenção nos primeiros 3s",
-              "improvementTips": ["dica prática 1 (ex: corte, legenda, gancho)", "dica prática 2", "dica prática 3"],
-              "suggestedTitles": ["título curto chamativo 1", "título curto chamativo 2", "título curto chamativo 3"],
-              "suggestedPostCaption": "legenda curta de postagem para descrição do vídeo",
-              "hashtags": ["#shorts", "#clips", "#viral", "#tag4", "#tag5"]${if (captionSchema.isNotEmpty()) ",\n              $captionSchema" else ""}
+              "verdictSummary": "Resumo direto de 2 frases explicando a nota de viralização e o ponto forte do clipe",
+              "improvementTips": ["dica curta 1 para aumentar retenção", "dica curta 2"],
+              "bestTitle": "O melhor título principal curto e chamativo",
+              "suggestedTitles": ["opção alternativa 1", "opção alternativa 2", "opção alternativa 3"],
+              "suggestedPostCaption": "frase curta para colocar na descrição do post",
+              "hashtags": ["#shorts", "#reels", "#tiktok", "#tag4", "#tag5", "#tag6"]
             }
         """.trimIndent()
-    }
-
-    /**
-     * Parses Groq Whisper verbose_json word timestamps into crisp short CaptionSegments
-     * snapped accurately to the spoken words. Falls back to segment timestamps if words are absent.
-     */
-    fun parseWhisperVerboseJsonToCaptions(
-        rawJson: String,
-        clipDurationSec: Float,
-        maxWordsPerChunk: Int = 3
-    ): Pair<String, List<CaptionSegment>> {
-        val safeDur = clipDurationSec.coerceAtLeast(0.5f)
-        val maxWords = maxWordsPerChunk.coerceIn(1, 6)
-        val decoded = runCatching { json.decodeFromString<WhisperVerboseResponse>(rawJson) }
-            .getOrElse { return "" to emptyList() }
-        val fullText = decoded.text.trim()
-
-        val validWords = decoded.words.filter { it.word.isNotBlank() }
-        if (validWords.isNotEmpty()) {
-            val result = mutableListOf<CaptionSegment>()
-            val bucket = mutableListOf<WhisperWord>()
-
-            fun flushBucket() {
-                if (bucket.isEmpty()) return
-                val text = bucket.joinToString(" ") { it.word.trim() }
-                    .replace(Regex("\\s+([,.!?])"), "$1")
-                    .trim()
-                if (text.isNotEmpty()) {
-                    val s = bucket.first().start.coerceIn(0f, (safeDur - 0.15f).coerceAtLeast(0f))
-                    val rawEnd = bucket.last().end
-                    val e = rawEnd.coerceAtLeast(s + 0.18f).coerceAtMost(safeDur)
-                    result.add(
-                        CaptionSegment(
-                            id = "ai_${UUID.randomUUID().toString().take(8)}",
-                            startSec = s,
-                            endSec = e,
-                            text = text
-                        )
-                    )
-                }
-                bucket.clear()
-            }
-
-            for (w in validWords) {
-                val prev = bucket.lastOrNull()
-                val gap = if (prev != null) (w.start - prev.end) else 0f
-                val prevEndsPunct = prev?.word?.trim()?.let {
-                    it.endsWith(".") || it.endsWith("!") || it.endsWith("?") || it.endsWith(",")
-                } == true
-
-                if (bucket.isNotEmpty() && (bucket.size >= maxWords || gap > 0.45f || prevEndsPunct)) {
-                    flushBucket()
-                }
-                bucket.add(w)
-            }
-            flushBucket()
-            return fullText to result
-        }
-
-        // Fallback to Whisper segment timestamps if word granularities weren't returned
-        val segCaptions = mutableListOf<CaptionSegment>()
-        for (seg in decoded.segments) {
-            val txt = seg.text.trim()
-            if (txt.isEmpty()) continue
-            val s = seg.start.coerceIn(0f, (safeDur - 0.15f).coerceAtLeast(0f))
-            val e = seg.end.coerceAtLeast(s + 0.25f).coerceAtMost(safeDur)
-            val subDur = (e - s).coerceAtLeast(0.25f)
-            val chunked = CaptionTools.autoChunkTextToSegments(
-                rawText = txt,
-                clipDurationSec = subDur,
-                maxWordsPerChunk = maxWords
-            )
-            chunked.forEach { c ->
-                segCaptions.add(
-                    c.copy(
-                        id = "ai_${UUID.randomUUID().toString().take(8)}",
-                        startSec = (s + c.startSec).coerceIn(0f, safeDur),
-                        endSec = (s + c.endSec).coerceIn(s + 0.15f, safeDur)
-                    )
-                )
-            }
-        }
-        return fullText to segCaptions
     }
 
     internal fun parseEditorialReviewJson(
         rawJson: String,
         clip: ClipEntity,
         providerLabel: String,
-        fallbackTranscript: String,
-        overrideCaptions: List<CaptionSegment>,
-        clipDurationSec: Float = (clip.endSec - clip.startSec).coerceAtLeast(0.5f)
+        usedCaptionsCount: Int
     ): AiLabAnalysisResult {
         val cleaned = stripMarkdownCodeFences(rawJson)
         val obj = runCatching { json.parseToJsonElement(cleaned).jsonObject }
@@ -660,15 +442,22 @@ object CloudAiClipAdvisor {
             ?: 72).coerceIn(0, 100)
 
         val verdict = obj.stringOrEmpty("verdictSummary")
-            .ifBlank { "Momento analisado pela IA." }
+            .ifBlank { "Momento avaliado com sucesso." }
 
         val tips = obj.stringList("improvementTips")
-            .ifEmpty { listOf("Destaque o gancho nos primeiros 3 segundos e use legendas dinâmicas.") }
+            .ifEmpty { listOf("Capriche nos primeiros 2 segundos do gancho e publique em 9:16.") }
 
-        val titles = obj.stringList("suggestedTitles")
+        val altTitles = obj.stringList("suggestedTitles")
             .filter { it.isNotBlank() }
+
+        val bestTitle = obj.stringOrEmpty("bestTitle")
+            .ifBlank { altTitles.firstOrNull() ?: clip.title }
+
+        val allSuggestions = (listOf(bestTitle) + altTitles)
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+            .distinct()
             .take(4)
-            .ifEmpty { listOf(clip.title) }
 
         val postCaption = obj.stringOrEmpty("suggestedPostCaption")
         val hashtags = obj.stringList("hashtags")
@@ -679,14 +468,6 @@ object CloudAiClipAdvisor {
             .filter { it.length > 1 }
             .distinct()
 
-        val transcript = obj.stringOrEmpty("transcriptText").ifBlank { fallbackTranscript }
-
-        val finalCaptions = if (overrideCaptions.isNotEmpty()) {
-            overrideCaptions
-        } else {
-            parseGeminiCaptionArray(obj["captions"], clipDurationSec)
-        }
-
         return AiLabAnalysisResult(
             clipId = clip.id,
             clipTitle = clip.title,
@@ -694,34 +475,12 @@ object CloudAiClipAdvisor {
             viralScore = viralScore,
             verdictSummary = verdict,
             improvementTips = tips,
-            suggestedTitles = titles,
+            bestTitle = bestTitle,
+            suggestedTitles = allSuggestions,
             suggestedPostCaption = postCaption,
             hashtags = hashtags,
-            transcriptText = transcript,
-            captions = finalCaptions
+            usedCaptionsCount = usedCaptionsCount
         )
-    }
-
-    private fun parseGeminiCaptionArray(
-        elem: JsonElement?,
-        clipDur: Float
-    ): List<CaptionSegment> {
-        val arr = elem as? JsonArray ?: return emptyList()
-        return arr.mapNotNull { item ->
-            val o = item as? JsonObject ?: return@mapNotNull null
-            val text = o.stringOrEmpty("text")
-            if (text.isBlank()) return@mapNotNull null
-            val rawS = o["startSec"]?.jsonPrimitive?.floatOrNull ?: return@mapNotNull null
-            val rawE = o["endSec"]?.jsonPrimitive?.floatOrNull ?: (rawS + 1.2f)
-            val s = rawS.coerceIn(0f, (clipDur - 0.15f).coerceAtLeast(0f))
-            val e = rawE.coerceAtLeast(s + 0.18f).coerceAtMost(clipDur)
-            CaptionSegment(
-                id = "gem_${UUID.randomUUID().toString().take(8)}",
-                startSec = s,
-                endSec = e,
-                text = text
-            )
-        }
     }
 
     internal fun stripMarkdownCodeFences(raw: String): String {
@@ -762,53 +521,6 @@ object CloudAiClipAdvisor {
             ?: throw IllegalStateException("Texto ausente na resposta do Gemini.")
     }
 
-    private fun postGroqWhisperMultipart(
-        apiKey: String,
-        wavBytes: ByteArray,
-        languageTag: String,
-        model: String = "whisper-large-v3-turbo"
-    ): String {
-        val boundary = "----VnixBoundary${System.currentTimeMillis()}"
-        val url = URL("https://api.groq.com/openai/v1/audio/transcriptions")
-        val conn = (url.openConnection() as HttpURLConnection).apply {
-            requestMethod = "POST"
-            doOutput = true
-            connectTimeout = 20_000
-            readTimeout = 60_000
-            setRequestProperty("Authorization", "Bearer $apiKey")
-            setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
-        }
-
-        try {
-            DataOutputStream(BufferedOutputStream(conn.outputStream)).use { out ->
-                fun writeField(name: String, value: String) {
-                    out.writeBytes("--$boundary\r\n")
-                    out.writeBytes("Content-Disposition: form-data; name=\"$name\"\r\n\r\n")
-                    out.writeBytes("$value\r\n")
-                }
-
-                writeField("model", model)
-                writeField("response_format", "verbose_json")
-                writeField("timestamp_granularities[]", "word")
-                writeField("timestamp_granularities[]", "segment")
-                if (languageTag.isNotBlank()) {
-                    writeField("language", languageTag.substringBefore('-').lowercase())
-                }
-
-                out.writeBytes("--$boundary\r\n")
-                out.writeBytes("Content-Disposition: form-data; name=\"file\"; filename=\"clip_audio.wav\"\r\n")
-                out.writeBytes("Content-Type: audio/wav\r\n\r\n")
-                out.write(wavBytes)
-                out.writeBytes("\r\n--$boundary--\r\n")
-                out.flush()
-            }
-
-            return readHttpResponse(conn, "Groq Whisper")
-        } finally {
-            conn.disconnect()
-        }
-    }
-
     private fun getJson(
         urlStr: String,
         headers: Map<String, String>,
@@ -837,7 +549,7 @@ object CloudAiClipAdvisor {
             requestMethod = "POST"
             doOutput = true
             connectTimeout = 20_000
-            readTimeout = 60_000
+            readTimeout = 45_000
             setRequestProperty("Content-Type", "application/json; charset=UTF-8")
             headers.forEach { (k, v) -> setRequestProperty(k, v) }
         }
@@ -858,7 +570,6 @@ object CloudAiClipAdvisor {
         val friendly = when (code) {
             401, 403 -> "Chave da API $providerName inválida ou sem permissão (HTTP $code). Confira sua chave."
             429 -> "Limite gratuito da API $providerName atingido no momento (HTTP 429). Aguarde alguns segundos."
-            413 -> "Áudio do clipe muito grande para envio grátis. Tente um clipe mais curto."
             else -> "Erro da API $providerName (HTTP $code): ${extractErrorMessage(text)}"
         }
         throw CloudHttpException(httpCode = code, rawBody = text, message = friendly)

@@ -681,34 +681,7 @@ class VnixEngineUnitTest {
     }
 
     @Test
-    fun cloudAiAdvisor_parsesWhisperWordTimestampsAndEditorialJson() {
-        val whisperJson = """
-            {
-              "text": "Olha essa jogada absurda agora",
-              "words": [
-                {"word": "Olha", "start": 0.40, "end": 0.72},
-                {"word": "essa", "start": 0.74, "end": 0.98},
-                {"word": "jogada", "start": 1.00, "end": 1.45},
-                {"word": "absurda", "start": 2.15, "end": 2.70},
-                {"word": "agora!", "start": 2.75, "end": 3.15}
-              ]
-            }
-        """.trimIndent()
-
-        val (transcript, wordCaptions) = CloudAiClipAdvisor.parseWhisperVerboseJsonToCaptions(
-            rawJson = whisperJson,
-            clipDurationSec = 10f,
-            maxWordsPerChunk = 3
-        )
-        assertEquals("Olha essa jogada absurda agora", transcript)
-        assertEquals(2, wordCaptions.size)
-        assertEquals("Olha essa jogada", wordCaptions[0].text)
-        assertEquals(0.40f, wordCaptions[0].startSec, 0.01f)
-        assertEquals(1.45f, wordCaptions[0].endSec, 0.01f)
-        assertEquals("absurda agora!", wordCaptions[1].text)
-        assertEquals(2.15f, wordCaptions[1].startSec, 0.01f)
-        assertEquals(3.15f, wordCaptions[1].endSec, 0.01f)
-
+    fun cloudAiAdvisor_parsesBestTitleHashtagsViralityScoreAndModels() {
         val clip = ClipEntity(
             id = "clip_1",
             videoId = "vid_1",
@@ -723,13 +696,10 @@ class VnixEngineUnitTest {
               "viralScore": 89,
               "verdictSummary": "Reação forte logo no início e boa clareza de fala.",
               "improvementTips": ["Corte 0.5s antes do grito", "Use legenda amarela grande"],
-              "suggestedTitles": ["ELE NÃO ESPERAVA ISSO!", "JOGADA INSANA NO FINAL", "REAÇÃO ABSURDA"],
+              "bestTitle": "ELE NÃO ESPERAVA ISSO NO FINAL!",
+              "suggestedTitles": ["JOGADA INSANA NO FINAL", "REAÇÃO ABSURDA"],
               "suggestedPostCaption": "O final surpreendeu todo mundo!",
-              "hashtags": ["shorts", "#gameplay", "viral clip"],
-              "captions": [
-                {"startSec": 0.5, "endSec": 1.8, "text": "Olha o que ele fez"},
-                {"startSec": 2.0, "endSec": 3.2, "text": "Foi inacreditável"}
-              ]
+              "hashtags": ["shorts", "#gameplay", "viral clip"]
             }
             ```
         """.trimIndent()
@@ -737,19 +707,17 @@ class VnixEngineUnitTest {
         val review = CloudAiClipAdvisor.parseEditorialReviewJson(
             rawJson = fencedEditorialJson,
             clip = clip,
-            providerLabel = "Google Gemini 2.5 Flash",
-            fallbackTranscript = "",
-            overrideCaptions = emptyList(),
-            clipDurationSec = 15f
+            providerLabel = "Gemini • gemini-3.5-flash-lite",
+            usedCaptionsCount = 5
         )
         assertEquals(89, review.viralScore)
+        assertEquals("ELE NÃO ESPERAVA ISSO NO FINAL!", review.bestTitle)
+        assertEquals("ELE NÃO ESPERAVA ISSO NO FINAL!", review.suggestedTitles.first())
         assertEquals(3, review.suggestedTitles.size)
-        assertEquals("ELE NÃO ESPERAVA ISSO!", review.suggestedTitles.first())
+        assertEquals(5, review.usedCaptionsCount)
         assertTrue(review.hashtags.contains("#shorts"))
         assertTrue(review.hashtags.contains("#gameplay"))
         assertTrue(review.hashtags.contains("#viralclip"))
-        assertEquals(2, review.captions.size)
-        assertEquals("Olha o que ele fez", review.captions[0].text)
 
         val modelsPayload = """
             {
@@ -768,7 +736,7 @@ class VnixEngineUnitTest {
         val thinkingJson = """
             <think>analyzing moment</think>
             Aqui está a análise:
-            {"viralScore": 78, "verdictSummary": "Bom gancho.", "improvementTips": ["Dica 1"], "suggestedTitles": ["Título Top"], "suggestedPostCaption": "Confira!", "hashtags": ["shorts"]}
+            {"viralScore": 78, "verdictSummary": "Bom gancho.", "improvementTips": ["Dica 1"], "bestTitle": "Título Top", "suggestedTitles": ["Opção 2"], "suggestedPostCaption": "Confira!", "hashtags": ["shorts"]}
         """.trimIndent()
         val cleaned = CloudAiClipAdvisor.stripMarkdownCodeFences(thinkingJson)
         assertTrue(cleaned.startsWith("{") && cleaned.endsWith("}"))
@@ -776,9 +744,9 @@ class VnixEngineUnitTest {
             rawJson = thinkingJson,
             clip = clip,
             providerLabel = "Groq • qwen/qwen3-32b",
-            fallbackTranscript = "",
-            overrideCaptions = emptyList()
+            usedCaptionsCount = 2
         )
         assertEquals(78, parsedThink.viralScore)
+        assertEquals("Título Top", parsedThink.bestTitle)
     }
 }

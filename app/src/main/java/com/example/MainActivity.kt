@@ -321,14 +321,11 @@ fun VnixStudioApp(viewModel: VnixViewModel) {
                                         viewModel.updateAiConfig(provider, groqKey, geminiKey)
                                     },
                                     onClearAiKey = { provider -> viewModel.clearAiKey(provider) },
-                                    onAnalyzeClipWithAi = { clipId, lang, maxWords ->
-                                        viewModel.analyzeClipWithAi(clipId, lang, maxWords)
+                                    onAnalyzeClipWithAi = { clipId ->
+                                        viewModel.analyzeClipWithAi(clipId)
                                     },
                                     onApplyTitleToClip = { clipId, title ->
                                         viewModel.applyAiTitleToClip(clipId, title)
-                                    },
-                                    onApplyCaptionsToClip = { clipId, captions ->
-                                        viewModel.applyAiCaptionsToClip(clipId, captions)
                                     },
                                     onOpenClipInEditor = { clipId ->
                                         viewModel.selectClip(clipId)
