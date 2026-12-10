@@ -118,6 +118,30 @@ object CloudAiClipAdvisor {
         }
     }
 
+    private class CloudHttpException(
+        val httpCode: Int,
+        val rawBody: String,
+        message: String
+    ) : IllegalStateException(message)
+
+    private val PREFERRED_GROQ_MODELS = listOf(
+        "llama-3.3-70b-versatile",
+        "meta-llama/llama-4-maverick-17b-128e-instruct",
+        "meta-llama/llama-4-scout-17b-16e-instruct",
+        "openai/gpt-oss-120b",
+        "llama-3.1-8b-instant",
+        "openai/gpt-oss-20b",
+        "qwen/qwen3-32b"
+    )
+
+    private val FALLBACK_GEMINI_MODELS = listOf(
+        "gemini-2.5-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-2.5-flash-lite",
+        "gemini-2.0-flash",
+        "gemini-3.8-flash"
+    )
+
     private fun runGroqPipeline(
         apiKey: String,
         video: VideoEntity,
@@ -130,16 +154,31 @@ object CloudAiClipAdvisor {
     ): AiLabAnalysisResult {
         var transcriptText = ""
         var captions = emptyList<CaptionSegment>()
+        var usedWhisperModel = ""
 
         if (wavBytes != null && wavBytes.size > 44) {
             onProgress("Transcrevendo fala com Whisper (Groq)...")
-            val whisperJson = postGroqWhisperMultipart(
-                apiKey = apiKey,
-                wavBytes = wavBytes,
-                languageTag = languageTag
-            )
+            val whisperCandidates = listOf("whisper-large-v3-turbo", "whisper-large-v3")
+            var whisperJson: String? = null
+            var lastWhisperErr: Throwable? = null
+            for (wModel in whisperCandidates) {
+                try {
+                    whisperJson = postGroqWhisperMultipart(
+                        apiKey = apiKey,
+                        wavBytes = wavBytes,
+                        languageTag = languageTag,
+                        model = wModel
+                    )
+                    usedWhisperModel = wModel
+                    break
+                } catch (e: CloudHttpException) {
+                    lastWhisperErr = e
+                    if (!isModelUnavailableError(e)) throw e
+                }
+            }
+            val finalWhisper = whisperJson ?: throw (lastWhisperErr ?: IllegalStateException("Falha no Whisper."))
             val parsed = parseWhisperVerboseJsonToCaptions(
-                rawJson = whisperJson,
+                rawJson = finalWhisper,
                 clipDurationSec = clipDur,
                 maxWordsPerChunk = maxWordsPerCaption
             )
@@ -147,7 +186,8 @@ object CloudAiClipAdvisor {
             captions = parsed.second
         }
 
-        onProgress("Avaliando momento e gerando títulos (Llama 3.3)...")
+        onProgress("Consultando modelos disponíveis na Groq...")
+        val chatModels = resolveGroqChatModels(apiKey)
         val prompt = buildEditorialPrompt(
             video = video,
             clip = clip,
@@ -157,16 +197,62 @@ object CloudAiClipAdvisor {
             languageTag = languageTag,
             maxWordsPerCaption = maxWordsPerCaption
         )
-        val chatBody = buildJsonObject {
-            put("model", "llama-3.3-70b-versatile")
+
+        var rawChatResponse: String? = null
+        var usedChatModel = chatModels.first()
+        var lastChatErr: Throwable? = null
+
+        for (modelId in chatModels) {
+            onProgress("Avaliando momento ($modelId)...")
+            try {
+                rawChatResponse = callGroqChatWithJsonFallback(
+                    apiKey = apiKey,
+                    modelId = modelId,
+                    prompt = prompt
+                )
+                usedChatModel = modelId
+                break
+            } catch (e: CloudHttpException) {
+                lastChatErr = e
+                if (isModelUnavailableError(e)) continue
+                throw e
+            }
+        }
+
+        val finalRaw = rawChatResponse
+            ?: throw (lastChatErr ?: IllegalStateException("Nenhum modelo de texto disponível na sua conta Groq."))
+        val contentJson = extractOpenAiChoiceContent(finalRaw)
+        val label = if (usedWhisperModel.isNotEmpty()) {
+            "Groq • $usedChatModel"
+        } else {
+            "Groq • $usedChatModel"
+        }
+        return parseEditorialReviewJson(
+            rawJson = contentJson,
+            clip = clip,
+            providerLabel = label,
+            fallbackTranscript = transcriptText,
+            overrideCaptions = captions
+        )
+    }
+
+    private fun callGroqChatWithJsonFallback(
+        apiKey: String,
+        modelId: String,
+        prompt: String
+    ): String {
+        fun buildBody(useJsonMode: Boolean): String = buildJsonObject {
+            put("model", modelId)
             put("temperature", 0.4)
-            put("response_format", buildJsonObject { put("type", "json_object") })
+            if (useJsonMode) {
+                put("response_format", buildJsonObject { put("type", "json_object") })
+            }
             put("messages", buildJsonArray {
                 add(buildJsonObject {
                     put("role", "system")
                     put(
                         "content",
-                        "Você é um editor especialista em Shorts, TikTok e Reels. Responda sempre em JSON válido no idioma solicitado."
+                        "Você é um editor especialista em Shorts, TikTok e Reels. Responda APENAS com um objeto JSON válido, sem texto extra nem markdown."
                     )
                 })
                 add(buildJsonObject {
@@ -176,20 +262,71 @@ object CloudAiClipAdvisor {
             })
         }.toString()
 
-        val rawChatResponse = postJson(
-            urlStr = "https://api.groq.com/openai/v1/chat/completions",
-            headers = mapOf("Authorization" to "Bearer $apiKey"),
-            bodyJson = chatBody,
-            providerName = "Groq"
-        )
-        val contentJson = extractOpenAiChoiceContent(rawChatResponse)
-        return parseEditorialReviewJson(
-            rawJson = contentJson,
-            clip = clip,
-            providerLabel = "Groq • Whisper + Llama 3.3",
-            fallbackTranscript = transcriptText,
-            overrideCaptions = captions
-        )
+        return try {
+            postJson(
+                urlStr = "https://api.groq.com/openai/v1/chat/completions",
+                headers = mapOf("Authorization" to "Bearer $apiKey"),
+                bodyJson = buildBody(useJsonMode = true),
+                providerName = "Groq"
+            )
+        } catch (e: CloudHttpException) {
+            val lower = e.rawBody.lowercase()
+            if (e.httpCode == 400 && (lower.contains("response_format") || lower.contains("json_object"))) {
+                postJson(
+                    urlStr = "https://api.groq.com/openai/v1/chat/completions",
+                    headers = mapOf("Authorization" to "Bearer $apiKey"),
+                    bodyJson = buildBody(useJsonMode = false),
+                    providerName = "Groq"
+                )
+            } else {
+                throw e
+            }
+        }
+    }
+
+    private fun resolveGroqChatModels(apiKey: String): List<String> {
+        val raw = runCatching {
+            getJson(
+                urlStr = "https://api.groq.com/openai/v1/models",
+                headers = mapOf("Authorization" to "Bearer $apiKey"),
+                providerName = "Groq"
+            )
+        }.getOrElse { err ->
+            if (err is CloudHttpException && (err.httpCode == 401 || err.httpCode == 403)) throw err
+            return PREFERRED_GROQ_MODELS
+        }
+        return pickPreferredGroqChatModelsFromJson(raw).ifEmpty { PREFERRED_GROQ_MODELS }
+    }
+
+    internal fun pickPreferredGroqChatModelsFromJson(rawModelsJson: String): List<String> {
+        val ids = runCatching {
+            val root = json.parseToJsonElement(rawModelsJson).jsonObject
+            root["data"]?.jsonArray?.mapNotNull {
+                it.jsonObject["id"]?.jsonPrimitive?.contentOrNull?.trim()
+            }.orEmpty()
+        }.getOrDefault(emptyList())
+
+        val chatCapable = ids.filter { id ->
+            val lower = id.lowercase()
+            lower.isNotEmpty() &&
+                !lower.contains("whisper") &&
+                !lower.contains("guard") &&
+                !lower.contains("tts") &&
+                !lower.contains("playai") &&
+                !lower.contains("orpheus") &&
+                !lower.contains("compound")
+        }.distinct()
+
+        if (chatCapable.isEmpty()) return emptyList()
+
+        val ordered = mutableListOf<String>()
+        PREFERRED_GROQ_MODELS.forEach { pref ->
+            if (pref in chatCapable) ordered.add(pref)
+        }
+        chatCapable.forEach { id ->
+            if (id !in ordered) ordered.add(id)
+        }
+        return ordered
     }
 
     private fun runGeminiPipeline(
@@ -203,6 +340,9 @@ object CloudAiClipAdvisor {
         onProgress: (String) -> Unit
     ): AiLabAnalysisResult {
         val hasAudioPayload = wavBytes != null && wavBytes.size > 44
+        onProgress("Consultando modelos disponíveis no Gemini...")
+        val geminiModels = resolveGeminiModels(apiKey)
+
         onProgress(
             if (hasAudioPayload) "Ouvindo áudio e analisando momento no Gemini..."
             else "Analisando metadados do clipe no Gemini..."
@@ -244,21 +384,98 @@ object CloudAiClipAdvisor {
             })
         }.toString()
 
-        val rawResponse = postJson(
-            urlStr = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
-            headers = mapOf("x-goog-api-key" to apiKey),
-            bodyJson = requestBody,
-            providerName = "Gemini"
-        )
-        val contentJson = extractGeminiCandidateText(rawResponse)
+        var rawResponse: String? = null
+        var usedModel = geminiModels.first()
+        var lastErr: Throwable? = null
+
+        for (modelId in geminiModels) {
+            try {
+                rawResponse = postJson(
+                    urlStr = "https://generativelanguage.googleapis.com/v1beta/models/$modelId:generateContent",
+                    headers = mapOf("x-goog-api-key" to apiKey),
+                    bodyJson = requestBody,
+                    providerName = "Gemini"
+                )
+                usedModel = modelId
+                break
+            } catch (e: CloudHttpException) {
+                lastErr = e
+                if (isModelUnavailableError(e)) continue
+                throw e
+            }
+        }
+
+        val finalRaw = rawResponse
+            ?: throw (lastErr ?: IllegalStateException("Nenhum modelo Gemini disponível para esta chave."))
+        val contentJson = extractGeminiCandidateText(finalRaw)
         return parseEditorialReviewJson(
             rawJson = contentJson,
             clip = clip,
-            providerLabel = "Google Gemini 2.5 Flash",
+            providerLabel = "Gemini • $usedModel",
             fallbackTranscript = "",
             overrideCaptions = emptyList(),
             clipDurationSec = clipDur
         )
+    }
+
+    private fun resolveGeminiModels(apiKey: String): List<String> {
+        val raw = runCatching {
+            getJson(
+                urlStr = "https://generativelanguage.googleapis.com/v1beta/models",
+                headers = mapOf("x-goog-api-key" to apiKey),
+                providerName = "Gemini"
+            )
+        }.getOrElse { err ->
+            if (err is CloudHttpException && (err.httpCode == 401 || err.httpCode == 403)) throw err
+            return FALLBACK_GEMINI_MODELS
+        }
+        val ids = runCatching {
+            val root = json.parseToJsonElement(raw).jsonObject
+            root["models"]?.jsonArray?.mapNotNull { elem ->
+                val obj = elem.jsonObject
+                val methods = obj["supportedGenerationMethods"]?.jsonArray
+                    ?.mapNotNull { it.jsonPrimitive.contentOrNull }
+                    .orEmpty()
+                val name = obj["name"]?.jsonPrimitive?.contentOrNull?.removePrefix("models/")?.trim().orEmpty()
+                if ("generateContent" in methods && name.startsWith("gemini")) name else null
+            }.orEmpty()
+        }.getOrDefault(emptyList())
+
+        val filtered = ids.filter { id ->
+            val lower = id.lowercase()
+            !lower.contains("embedding") &&
+                !lower.contains("tts") &&
+                !lower.contains("image") &&
+                !lower.contains("robotics") &&
+                !lower.contains("live")
+        }.distinct()
+
+        if (filtered.isEmpty()) return FALLBACK_GEMINI_MODELS
+
+        val ordered = mutableListOf<String>()
+        FALLBACK_GEMINI_MODELS.forEach { pref ->
+            if (pref in filtered) ordered.add(pref)
+        }
+        filtered.filter { it.contains("flash", ignoreCase = true) }.forEach { id ->
+            if (id !in ordered) ordered.add(id)
+        }
+        filtered.forEach { id ->
+            if (id !in ordered) ordered.add(id)
+        }
+        return ordered
+    }
+
+    private fun isModelUnavailableError(e: CloudHttpException): Boolean {
+        if (e.httpCode == 404) return true
+        if (e.httpCode != 400) return false
+        val lower = e.rawBody.lowercase()
+        return lower.contains("model") && (
+            lower.contains("not exist") ||
+                lower.contains("not found") ||
+                lower.contains("decommissioned") ||
+                lower.contains("do not have access") ||
+                lower.contains("not supported")
+            )
     }
 
     private fun buildEditorialPrompt(
@@ -478,12 +695,22 @@ object CloudAiClipAdvisor {
     }
 
     internal fun stripMarkdownCodeFences(raw: String): String {
-        val trimmed = raw.trim()
-        if (!trimmed.startsWith("```")) return trimmed
-        val lines = trimmed.lines()
-        val droppedStart = if (lines.firstOrNull()?.startsWith("```") == true) lines.drop(1) else lines
-        val droppedEnd = if (droppedStart.lastOrNull()?.trim() == "```") droppedStart.dropLast(1) else droppedStart
-        return droppedEnd.joinToString("\n").trim()
+        val noThink = raw.replace(Regex("<think>[\\s\\S]*?</think>", RegexOption.IGNORE_CASE), "").trim()
+        val trimmed = if (noThink.startsWith("```")) {
+            val lines = noThink.lines()
+            val droppedStart = if (lines.firstOrNull()?.startsWith("```") == true) lines.drop(1) else lines
+            val droppedEnd = if (droppedStart.lastOrNull()?.trim() == "```") droppedStart.dropLast(1) else droppedStart
+            droppedEnd.joinToString("\n").trim()
+        } else {
+            noThink
+        }
+        val firstBrace = trimmed.indexOf('{')
+        val lastBrace = trimmed.lastIndexOf('}')
+        return if (firstBrace >= 0 && lastBrace > firstBrace) {
+            trimmed.substring(firstBrace, lastBrace + 1)
+        } else {
+            trimmed
+        }
     }
 
     private fun extractOpenAiChoiceContent(rawResponse: String): String {
@@ -508,7 +735,8 @@ object CloudAiClipAdvisor {
     private fun postGroqWhisperMultipart(
         apiKey: String,
         wavBytes: ByteArray,
-        languageTag: String
+        languageTag: String,
+        model: String = "whisper-large-v3-turbo"
     ): String {
         val boundary = "----VnixBoundary${System.currentTimeMillis()}"
         val url = URL("https://api.groq.com/openai/v1/audio/transcriptions")
@@ -529,7 +757,7 @@ object CloudAiClipAdvisor {
                     out.writeBytes("$value\r\n")
                 }
 
-                writeField("model", "whisper-large-v3-turbo")
+                writeField("model", model)
                 writeField("response_format", "verbose_json")
                 writeField("timestamp_granularities[]", "word")
                 writeField("timestamp_granularities[]", "segment")
@@ -546,6 +774,24 @@ object CloudAiClipAdvisor {
             }
 
             return readHttpResponse(conn, "Groq Whisper")
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun getJson(
+        urlStr: String,
+        headers: Map<String, String>,
+        providerName: String
+    ): String {
+        val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = 10_000
+            readTimeout = 15_000
+            headers.forEach { (k, v) -> setRequestProperty(k, v) }
+        }
+        try {
+            return readHttpResponse(conn, providerName)
         } finally {
             conn.disconnect()
         }
@@ -585,7 +831,7 @@ object CloudAiClipAdvisor {
             413 -> "Áudio do clipe muito grande para envio grátis. Tente um clipe mais curto."
             else -> "Erro da API $providerName (HTTP $code): ${extractErrorMessage(text)}"
         }
-        throw IllegalStateException(friendly)
+        throw CloudHttpException(httpCode = code, rawBody = text, message = friendly)
     }
 
     private fun extractErrorMessage(raw: String): String {

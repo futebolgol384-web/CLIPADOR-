@@ -750,5 +750,35 @@ class VnixEngineUnitTest {
         assertTrue(review.hashtags.contains("#viralclip"))
         assertEquals(2, review.captions.size)
         assertEquals("Olha o que ele fez", review.captions[0].text)
+
+        val modelsPayload = """
+            {
+              "data": [
+                {"id": "whisper-large-v3-turbo"},
+                {"id": "playai-tts"},
+                {"id": "llama-3.1-8b-instant"},
+                {"id": "openai/gpt-oss-120b"},
+                {"id": "meta-llama/llama-guard-4-12b"}
+              ]
+            }
+        """.trimIndent()
+        val chosenModels = CloudAiClipAdvisor.pickPreferredGroqChatModelsFromJson(modelsPayload)
+        assertEquals(listOf("openai/gpt-oss-120b", "llama-3.1-8b-instant"), chosenModels)
+
+        val thinkingJson = """
+            <think>analyzing moment</think>
+            Aqui está a análise:
+            {"viralScore": 78, "verdictSummary": "Bom gancho.", "improvementTips": ["Dica 1"], "suggestedTitles": ["Título Top"], "suggestedPostCaption": "Confira!", "hashtags": ["shorts"]}
+        """.trimIndent()
+        val cleaned = CloudAiClipAdvisor.stripMarkdownCodeFences(thinkingJson)
+        assertTrue(cleaned.startsWith("{") && cleaned.endsWith("}"))
+        val parsedThink = CloudAiClipAdvisor.parseEditorialReviewJson(
+            rawJson = thinkingJson,
+            clip = clip,
+            providerLabel = "Groq • qwen/qwen3-32b",
+            fallbackTranscript = "",
+            overrideCaptions = emptyList()
+        )
+        assertEquals(78, parsedThink.viralScore)
     }
 }
