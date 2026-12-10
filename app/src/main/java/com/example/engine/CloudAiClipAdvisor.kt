@@ -6,6 +6,7 @@ import com.example.model.AiConnectionStatus
 import com.example.model.AiLabAnalysisResult
 import com.example.model.AiProvider
 import com.example.model.CaptionSegment
+import com.example.model.CaptionWordTiming
 import com.example.model.ProviderTelemetry
 import com.example.model.StudioSettings
 import kotlinx.coroutines.Dispatchers
@@ -83,6 +84,13 @@ object CloudAiClipAdvisor {
         val primary: AiProvider?,
         val fallback: AiProvider?,
         val reason: String
+    )
+
+    data class GroqWhisperOutcome(
+        val segments: List<CaptionSegment>,
+        val telemetry: ProviderTelemetry,
+        val wordsCount: Int,
+        val modelUsed: String
     )
 
     private val PREFERRED_GROQ_MODELS = listOf(
@@ -368,6 +376,154 @@ object CloudAiClipAdvisor {
             requestsCount = 0,
             message = "Gemini conectado (${models.size} modelos • ${res.latencyMs}ms)!"
         )
+    }
+
+    suspend fun transcribeWavWithGroqWhisper(
+        apiKey: String,
+        wavBytes: ByteArray,
+        clipDurationSec: Float,
+        maxWordsPerChunk: Int,
+        languageTag: String = "pt-BR"
+    ): GroqWhisperOutcome = withContext(Dispatchers.IO) {
+        val cleanKey = apiKey.trim()
+        require(cleanKey.isNotBlank()) { "Chave da Groq ausente." }
+        val langCode = languageTag.substringBefore('-').trim().lowercase().takeIf { it.length == 2 }
+        val whisperModels = listOf("whisper-large-v3-turbo", "whisper-large-v3")
+
+        var rawHttp: HttpResponseData? = null
+        var usedModel = whisperModels.first()
+        var lastErr: CloudHttpException? = null
+
+        for (modelId in whisperModels) {
+            try {
+                rawHttp = postMultipartAudio(
+                    urlStr = "https://api.groq.com/openai/v1/audio/transcriptions",
+                    apiKey = cleanKey,
+                    wavBytes = wavBytes,
+                    modelId = modelId,
+                    languageCode = langCode
+                )
+                usedModel = modelId
+                break
+            } catch (e: CloudHttpException) {
+                lastErr = e
+                if (isModelUnavailableError(e)) continue
+                val status = if (e.httpCode == 429) AiConnectionStatus.RATE_LIMITED else AiConnectionStatus.ERROR
+                val tel = buildGroqTelemetryFromHeaders(
+                    headers = e.headers,
+                    status = status,
+                    nowMs = System.currentTimeMillis(),
+                    latencyMs = e.latencyMs,
+                    activeModel = modelId,
+                    availableModelsCount = 0,
+                    lastError = e.message,
+                    httpCode = e.httpCode
+                )
+                throw AiAnalysisException(tel, e.message ?: "Erro ao transcrever com Groq Whisper.", e)
+            }
+        }
+
+        val finalHttp = rawHttp ?: throw AiAnalysisException(
+            telemetry = ProviderTelemetry(
+                providerId = AiProvider.GROQ.id,
+                status = AiConnectionStatus.ERROR,
+                lastCheckedAtMs = System.currentTimeMillis(),
+                lastHttpCode = lastErr?.httpCode,
+                lastError = lastErr?.message ?: "Modelo Whisper indisponível."
+            ),
+            message = lastErr?.message ?: "Modelo Whisper indisponível."
+        )
+
+        val (segments, wordsCount) = parseGroqWhisperVerboseJson(
+            rawJson = finalHttp.body,
+            clipDurationSec = clipDurationSec,
+            maxWordsPerChunk = maxWordsPerChunk
+        )
+        val telemetry = buildGroqTelemetryFromHeaders(
+            headers = finalHttp.headers,
+            status = AiConnectionStatus.CONNECTED,
+            nowMs = System.currentTimeMillis(),
+            latencyMs = finalHttp.latencyMs,
+            activeModel = usedModel,
+            availableModelsCount = whisperModels.size,
+            lastError = null,
+            httpCode = finalHttp.code
+        )
+        GroqWhisperOutcome(
+            segments = segments,
+            telemetry = telemetry,
+            wordsCount = wordsCount,
+            modelUsed = usedModel
+        )
+    }
+
+    internal fun parseGroqWhisperVerboseJson(
+        rawJson: String,
+        clipDurationSec: Float,
+        maxWordsPerChunk: Int
+    ): Pair<List<CaptionSegment>, Int> {
+        val safeDur = clipDurationSec.coerceAtLeast(0.5f)
+        val root = runCatching { json.parseToJsonElement(rawJson).jsonObject }
+            .getOrElse { return emptyList<CaptionSegment>() to 0 }
+
+        val wordsArray = root["words"]?.jsonArray
+        if (wordsArray != null && wordsArray.isNotEmpty()) {
+            val timedWords = wordsArray.mapNotNull { elem ->
+                val obj = elem as? JsonObject ?: return@mapNotNull null
+                val w = obj["word"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                val s = obj["start"]?.jsonPrimitive?.floatOrNull ?: return@mapNotNull null
+                val e = obj["end"]?.jsonPrimitive?.floatOrNull ?: s
+                if (w.isEmpty()) null else CaptionWordTiming(w, s.coerceIn(0f, safeDur), e.coerceIn(s, safeDur))
+            }
+            if (timedWords.isNotEmpty()) {
+                val grouped = CaptionTools.groupTimedWordsToSegments(
+                    timedWords = timedWords,
+                    clipDurationSec = safeDur,
+                    maxWordsPerChunk = maxWordsPerChunk
+                )
+                return grouped to timedWords.size
+            }
+        }
+
+        val segsArray = root["segments"]?.jsonArray
+        if (segsArray != null && segsArray.isNotEmpty()) {
+            val out = mutableListOf<CaptionSegment>()
+            var totalWords = 0
+            for (elem in segsArray) {
+                val obj = elem as? JsonObject ?: continue
+                val txt = obj["text"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                val s = (obj["start"]?.jsonPrimitive?.floatOrNull ?: 0f).coerceIn(0f, safeDur)
+                val e = (obj["end"]?.jsonPrimitive?.floatOrNull ?: (s + 1f)).coerceIn((s + 0.2f).coerceAtMost(safeDur), safeDur)
+                if (txt.isEmpty()) continue
+                val segWords = txt.split(Regex("\\s+")).filter { it.isNotEmpty() }
+                totalWords += segWords.size
+                val localDur = (e - s).coerceAtLeast(0.25f)
+                val localChunks = CaptionTools.autoChunkTextToSegments(
+                    rawText = txt,
+                    clipDurationSec = localDur,
+                    speechWindows = listOf(0f to localDur),
+                    maxWordsPerChunk = maxWordsPerChunk
+                ).map { chunk ->
+                    val prevEnd = out.lastOrNull()?.endSec ?: 0f
+                    val absS = (s + chunk.startSec).coerceIn(prevEnd, (safeDur - 0.15f).coerceAtLeast(prevEnd))
+                    val absE = (s + chunk.endSec).coerceIn((absS + 0.18f).coerceAtMost(safeDur), safeDur)
+                    chunk.copy(startSec = absS, endSec = absE)
+                }
+                out.addAll(localChunks)
+            }
+            return out to totalWords
+        }
+
+        val plainText = root["text"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        if (plainText.isNotEmpty()) {
+            val chunks = CaptionTools.autoChunkTextToSegments(
+                rawText = plainText,
+                clipDurationSec = safeDur,
+                maxWordsPerChunk = maxWordsPerChunk
+            )
+            return chunks to plainText.split(Regex("\\s+")).count { it.isNotEmpty() }
+        }
+        return emptyList<CaptionSegment>() to 0
     }
 
     suspend fun analyzeClipWithCloudAi(
@@ -1040,6 +1196,54 @@ object CloudAiClipAdvisor {
         try {
             conn.outputStream.use { it.write(bodyJson.toByteArray(Charsets.UTF_8)) }
             return readHttpResponse(conn, providerName, t0)
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun postMultipartAudio(
+        urlStr: String,
+        apiKey: String,
+        wavBytes: ByteArray,
+        modelId: String,
+        languageCode: String?
+    ): HttpResponseData {
+        val boundary = "----VnixWhisperBoundary${System.currentTimeMillis()}"
+        val lineEnd = "\r\n"
+        val t0 = System.currentTimeMillis()
+        val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            doOutput = true
+            connectTimeout = 20_000
+            readTimeout = 60_000
+            setRequestProperty("Authorization", "Bearer $apiKey")
+            setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
+        }
+        try {
+            conn.outputStream.use { out ->
+                fun writeTextPart(name: String, value: String) {
+                    val header = "--$boundary$lineEnd" +
+                        "Content-Disposition: form-data; name=\"$name\"$lineEnd$lineEnd" +
+                        "$value$lineEnd"
+                    out.write(header.toByteArray(Charsets.UTF_8))
+                }
+                writeTextPart("model", modelId)
+                writeTextPart("response_format", "verbose_json")
+                writeTextPart("timestamp_granularities[]", "word")
+                writeTextPart("temperature", "0")
+                if (!languageCode.isNullOrBlank()) {
+                    writeTextPart("language", languageCode)
+                }
+                val fileHeader = "--$boundary$lineEnd" +
+                    "Content-Disposition: form-data; name=\"file\"; filename=\"clip_audio.wav\"$lineEnd" +
+                    "Content-Type: audio/wav$lineEnd$lineEnd"
+                out.write(fileHeader.toByteArray(Charsets.UTF_8))
+                out.write(wavBytes)
+                out.write(lineEnd.toByteArray(Charsets.UTF_8))
+                out.write("--$boundary--$lineEnd".toByteArray(Charsets.UTF_8))
+                out.flush()
+            }
+            return readHttpResponse(conn, "Groq", t0)
         } finally {
             conn.disconnect()
         }

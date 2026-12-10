@@ -910,4 +910,68 @@ class VnixEngineUnitTest {
         val atBoundary = CaptionRenderer.resolveActiveState(touching, 2.0f, style)
         assertEquals("s2", atBoundary?.segment?.id)
     }
+
+    @Test
+    fun captionWhisperWordTimingAndContrastGate_preventDelayOnSoftNarratorSpeech() {
+        // Narrated Shorts profile: 12% pauses around -33 dB, soft voice at -28..-25 dB, loud voice at -18 dB
+        // Must NOT lift gate above -28 dB (which previously dropped soft voice phrases)
+        val narratedDbs = FloatArray(100) { i ->
+            when {
+                i < 12 -> -33f
+                i < 55 -> -25f
+                else -> -18f
+            }
+        }
+        val gate = CaptionTools.computeSpeechContrastDb(narratedDbs, userSilenceDb = -34)
+        assertTrue("Gate $gate must keep -28 dB soft narrator voices active", gate <= -30f)
+
+        // Loudness variation must NOT warp time: two equal-weight phrases across a 4s continuous window
+        // split evenly around 2.0s even when the second half is 3x louder in energy
+        val skewedEnergy = FloatArray(80) { i -> if (i < 40) 0.40f else 1.35f }
+        val nonWarped = CaptionTools.autoChunkTextToSegments(
+            rawText = "Casa azul bola verde",
+            clipDurationSec = 4.0f,
+            speechWindows = listOf(0f to 4.0f),
+            maxWordsPerChunk = 2,
+            energyProfile = skewedEnergy,
+            energyBinSec = 0.05f
+        )
+        assertEquals(2, nonWarped.size)
+        assertTrue("Split ${nonWarped[0].endSec} should stay near ~2.0s instead of warping late", nonWarped[0].endSec in 1.75f..2.25f)
+
+        // Groq Whisper verbose_json word-level timestamps group cleanly at pauses & punctuation and drive exact karaoke
+        val whisperJson = """
+            {
+              "text": "Ele comprou a Anthropic! E o mercado parou.",
+              "words": [
+                {"word": "Ele", "start": 1.00, "end": 1.20},
+                {"word": "comprou", "start": 1.22, "end": 1.55},
+                {"word": "a", "start": 1.56, "end": 1.62},
+                {"word": "Anthropic!", "start": 1.64, "end": 2.15},
+                {"word": "E", "start": 2.60, "end": 2.70},
+                {"word": "o", "start": 2.72, "end": 2.80},
+                {"word": "mercado", "start": 2.82, "end": 3.25},
+                {"word": "parou.", "start": 3.27, "end": 3.70}
+              ]
+            }
+        """.trimIndent()
+        val (segs, wordCount) = CloudAiClipAdvisor.parseGroqWhisperVerboseJson(
+            rawJson = whisperJson,
+            clipDurationSec = 5.0f,
+            maxWordsPerChunk = 4
+        )
+        assertEquals(8, wordCount)
+        assertEquals(2, segs.size)
+        assertEquals("Ele comprou a Anthropic!", segs[0].text)
+        assertEquals("E o mercado parou.", segs[1].text)
+        assertEquals(4, segs[0].wordTimings.size)
+        assertTrue(segs[0].startSec in 0.94f..1.00f)
+        assertTrue(segs[1].startSec in 2.54f..2.60f)
+
+        val style = CaptionPreset.VIRAL_NEON.style.copy(enabled = true, karaokeHighlight = true)
+        val atAnthropic = CaptionRenderer.resolveActiveState(segs, 1.70f, style)
+        assertEquals(3, atAnthropic?.activeWordIndex)
+        val atMercado = CaptionRenderer.resolveActiveState(segs, 2.90f, style)
+        assertEquals(2, atMercado?.activeWordIndex)
+    }
 }

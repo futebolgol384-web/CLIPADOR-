@@ -710,7 +710,7 @@ fun CaptionEditorSection(
                         value = seg.text,
                         onValueChange = { newText ->
                             val updated = captions.map {
-                                if (it.id == seg.id) it.copy(text = newText) else it
+                                if (it.id == seg.id) it.copy(text = newText, wordTimings = emptyList()) else it
                             }
                             onCaptionsChange(updated)
                         },
@@ -727,7 +727,7 @@ fun CaptionEditorSection(
                             onClick = {
                                 val ns = (seg.startSec - 0.3f).coerceAtLeast(0f)
                                 onCaptionsChange(captions.map {
-                                    if (it.id == seg.id) it.copy(startSec = ns) else it
+                                    if (it.id == seg.id) it.copy(startSec = ns, wordTimings = emptyList()) else it
                                 })
                             },
                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
@@ -738,7 +738,7 @@ fun CaptionEditorSection(
                             onClick = {
                                 val ne = (seg.endSec + 0.3f).coerceAtMost(clipDurationSec)
                                 onCaptionsChange(captions.map {
-                                    if (it.id == seg.id) it.copy(endSec = ne) else it
+                                    if (it.id == seg.id) it.copy(endSec = ne, wordTimings = emptyList()) else it
                                 })
                             },
                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),

@@ -8,6 +8,7 @@ import android.media.MediaFormat
 import android.net.Uri
 import com.example.media.MediaProbe
 import com.example.model.CaptionSegment
+import com.example.model.CaptionWordTiming
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -193,6 +194,79 @@ object CaptionTools {
     }
 
     /**
+     * Groups exact word-level timestamps (e.g. from Whisper `verbose_json`) into crisp viral chunks
+     * respecting punctuation, natural speech pauses (>= 0.28s), and per-word karaoke timing.
+     */
+    fun groupTimedWordsToSegments(
+        timedWords: List<CaptionWordTiming>,
+        clipDurationSec: Float,
+        maxWordsPerChunk: Int = 4
+    ): List<CaptionSegment> {
+        val safeDur = clipDurationSec.coerceAtLeast(0.5f)
+        val cleanWords = timedWords
+            .mapNotNull { wt ->
+                val clean = wt.word.trim()
+                if (clean.isEmpty()) null
+                else {
+                    val s = wt.startSec.coerceIn(0f, safeDur)
+                    val e = wt.endSec.coerceIn(s, safeDur)
+                    CaptionWordTiming(clean, s, e)
+                }
+            }
+            .sortedBy { it.startSec }
+        if (cleanWords.isEmpty()) return emptyList()
+
+        val limit = maxWordsPerChunk.coerceIn(1, 8)
+        val groups = mutableListOf<List<CaptionWordTiming>>()
+        var cur = mutableListOf<CaptionWordTiming>()
+
+        for ((idx, wt) in cleanWords.withIndex()) {
+            cur.add(wt)
+            val lastChar = wt.word.lastOrNull()
+            val hasNext = idx < cleanWords.lastIndex
+            val nextGap = if (hasNext) cleanWords[idx + 1].startSec - wt.endSec else 0f
+            val strongSentenceEnd = lastChar == '.' || lastChar == '!' || lastChar == '?'
+            val clauseBreak = (lastChar == ',' || lastChar == ';' || lastChar == ':') && cur.size >= 2
+            val pauseBreak = hasNext && nextGap >= 0.28f
+            val reachedLimit = cur.size >= limit
+
+            if (!hasNext || reachedLimit || strongSentenceEnd || clauseBreak || pauseBreak) {
+                groups.add(cur)
+                cur = mutableListOf()
+            }
+        }
+        if (cur.isNotEmpty()) groups.add(cur)
+
+        val out = mutableListOf<CaptionSegment>()
+        var prevEnd = 0f
+        for (gIdx in groups.indices) {
+            val g = groups[gIdx]
+            val nextGroupStart = groups.getOrNull(gIdx + 1)?.firstOrNull()?.startSec ?: safeDur
+            // 40ms visual perception lead-in locks caption onset right onto lip/voice start
+            val segStart = (g.first().startSec - 0.04f).coerceIn(prevEnd, (safeDur - 0.12f).coerceAtLeast(prevEnd))
+            val rawEnd = g.last().endSec
+            val paddedEnd = minOf(nextGroupStart, rawEnd + 0.14f)
+            val segEnd = max(paddedEnd, (segStart + 0.22f).coerceAtMost(safeDur)).coerceAtMost(safeDur)
+            val normWords = g.map { wt ->
+                val ws = wt.startSec.coerceIn(segStart, segEnd)
+                val we = wt.endSec.coerceIn(ws, segEnd)
+                wt.copy(startSec = ws, endSec = we)
+            }
+            out.add(
+                CaptionSegment(
+                    id = "cap_${UUID.randomUUID().toString().take(8)}",
+                    startSec = segStart,
+                    endSec = segEnd,
+                    text = normWords.joinToString(" ") { it.word },
+                    wordTimings = normWords
+                )
+            )
+            prevEnd = segEnd
+        }
+        return out
+    }
+
+    /**
      * Re-aligns already edited/existing [segments] (preserving their exact IDs and text lines)
      * onto locally measured [speechWindows] and [energyProfile] so captions snap back into rhythm
      * with the spoken audio.
@@ -223,7 +297,7 @@ object CaptionTools {
 
         return nonBlank.mapIndexed { idx, seg ->
             val (s, e) = ranges[idx]
-            seg.copy(startSec = s, endSec = e)
+            seg.copy(startSec = s, endSec = e, wordTimings = emptyList())
         }
     }
 
@@ -284,24 +358,21 @@ object CaptionTools {
             }
 
             if (activeBins.isNotEmpty()) {
-                val sortedNonZero = activeBins.map { it.third }.filter { it > 0f }.sorted()
-                val floorEnergy = if (sortedNonZero.isNotEmpty()) {
-                    sortedNonZero[sortedNonZero.size / 2] * 0.35f
-                } else {
-                    0.40f
+                // Advance linearly by active speech time (no loudness time-warping!) so quiet beginnings
+                // never stretch and push later captions into delay. Use energyProfile only to snap
+                // interior chunk boundaries (+/-120ms) onto local quiet dips between syllables.
+                val timeWeights = FloatArray(activeBins.size) { i ->
+                    (activeBins[i].second - activeBins[i].first).coerceAtLeast(1e-4f)
                 }
-                val weights = FloatArray(activeBins.size) { i ->
-                    max(activeBins[i].third, floorEnergy)
-                }
-                val totalEnergy = weights.sum().coerceAtLeast(1e-5f)
+                val totalActiveTime = timeWeights.sum().coerceAtLeast(1e-4f)
 
                 fun timeAtFraction(frac: Float, isStartBoundary: Boolean): Float {
                     if (frac <= 0f) return activeBins.first().first
                     if (frac >= 1f) return activeBins.last().second
-                    val target = frac * totalEnergy
+                    val target = frac * totalActiveTime
                     var acc = 0f
                     for (i in activeBins.indices) {
-                        val w = weights[i]
+                        val w = timeWeights[i]
                         val hit = if (isStartBoundary) (acc + w > target + 1e-6f) else (acc + w >= target - 1e-6f)
                         if (hit) {
                             val local = ((target - acc) / w.coerceAtLeast(1e-6f)).coerceIn(0f, 1f)
@@ -313,15 +384,58 @@ object CaptionTools {
                     return activeBins.last().second
                 }
 
-                val rawRanges = mutableListOf<Pair<Float, Float>>()
+                fun refineBoundaryToDip(rawTime: Float, minTime: Float, maxTime: Float): Float {
+                    if (maxTime - minTime <= 0.06f) return rawTime.coerceIn(minTime, maxTime)
+                    val lo = max(minTime, rawTime - 0.12f)
+                    val hi = minOf(maxTime, rawTime + 0.12f)
+                    if (hi <= lo + 0.02f) return rawTime.coerceIn(minTime, maxTime)
+                    var bestTime = rawTime.coerceIn(lo, hi)
+                    var bestScore = Float.MAX_VALUE
+                    for ((bs, be, eArea) in activeBins) {
+                        val mid = (bs + be) * 0.5f
+                        if (mid in lo..hi) {
+                            val dur = (be - bs).coerceAtLeast(1e-4f)
+                            val energyRate = eArea / dur
+                            val distPenalty = abs(mid - rawTime) * 0.8f
+                            val score = energyRate + distPenalty
+                            if (score < bestScore) {
+                                bestScore = score
+                                bestTime = mid
+                            }
+                        }
+                    }
+                    return bestTime.coerceIn(minTime, maxTime)
+                }
+
+                val rawBoundaries = FloatArray(itemWeights.size + 1)
+                rawBoundaries[0] = activeBins.first().first
+                rawBoundaries[itemWeights.size] = activeBins.last().second
                 var cumW = 0f
-                for (idx in itemWeights.indices) {
-                    val startFrac = cumW / totalWeight
+                for (idx in 0 until itemWeights.lastIndex) {
                     cumW += itemWeights[idx]
-                    val endFrac = (cumW / totalWeight).coerceIn(startFrac, 1f)
-                    val segStart = timeAtFraction(startFrac, isStartBoundary = true)
-                    val segEnd = timeAtFraction(endFrac, isStartBoundary = false)
-                    rawRanges.add(segStart to segEnd)
+                    val frac = (cumW / totalWeight).coerceIn(0f, 1f)
+                    rawBoundaries[idx + 1] = timeAtFraction(frac, isStartBoundary = false)
+                }
+                for (idx in 1 until itemWeights.size) {
+                    val minAllowed = rawBoundaries[idx - 1] + 0.18f
+                    val maxAllowed = rawBoundaries[idx + 1] - 0.18f
+                    if (maxAllowed > minAllowed) {
+                        rawBoundaries[idx] = refineBoundaryToDip(rawBoundaries[idx], minAllowed, maxAllowed)
+                    }
+                }
+
+                val rawRanges = (0 until itemWeights.size).map { idx ->
+                    val segStart = if (idx == 0) {
+                        rawBoundaries[0]
+                    } else {
+                        // Snap across any inter-window gap between rawBoundaries[idx] and next active bin
+                        val b = rawBoundaries[idx]
+                        val containing = activeBins.firstOrNull { (bs, be, _) -> b >= bs && b <= be }
+                        if (containing != null) b else {
+                            activeBins.firstOrNull { (bs, _, _) -> bs >= b }?.first ?: b
+                        }
+                    }
+                    segStart to rawBoundaries[idx + 1]
                 }
                 return snapRangesToSpeechWindows(rawRanges, windows, safeDur)
             }
@@ -340,7 +454,7 @@ object CaptionTools {
                 windowCursor = windows[windowIdx].first
             }
 
-            val segStart = windowCursor.coerceIn(0f, (safeDur - 0.15f).coerceAtLeast(0f))
+            val segStart = windowCursor.coerceIn(0f, (safeDur - 0.15f).coerceAtLeast(prevEndOrZero(rawRanges)))
             val winEnd = windows[windowIdx].second
             val isLast = idx == itemWeights.lastIndex
             val segEnd = if (isLast) {
@@ -364,6 +478,9 @@ object CaptionTools {
         }
         return snapRangesToSpeechWindows(rawRanges, windows, safeDur)
     }
+
+    private fun prevEndOrZero(ranges: List<Pair<Float, Float>>): Float =
+        ranges.lastOrNull()?.second ?: 0f
 
     /**
      * Prevents captions from popping up early at the trailing edge of a previous speech burst
@@ -389,12 +506,14 @@ object CaptionTools {
                     val wNext = windows[wIdx + 1]
                     val gap = wNext.first - wCur.second
                     if (gap >= 0.12f) {
-                        // If start fell into the final <=120ms tail of wCur while end is in wNext+, jump across the gap to wNext.first
-                        if (s >= wCur.second - 0.12f && s < wNext.first && e >= wNext.first + 0.18f) {
+                        val beforeGap = (wCur.second - s).coerceAtLeast(0f)
+                        val afterGap = (e - wNext.first).coerceAtLeast(0f)
+                        // If start fell near the tail of wCur while the majority of the chunk sits in wNext, jump to wNext.first
+                        if (s >= wCur.second - 0.20f && s < wNext.first && afterGap > beforeGap * 1.3f && afterGap >= 0.18f) {
                             s = max(prevEnd, wNext.first)
                         }
-                        // If end barely spilled <=100ms past the silence pause into wNext while start was well inside wCur, clamp to wCur.second
-                        if (s <= wCur.second - 0.18f && e > wCur.second && e <= wNext.first + 0.10f) {
+                        // If most of the chunk belongs to wCur and end barely spilled past the pause into wNext, clamp to wCur.second
+                        if (s <= wCur.second - 0.18f && e > wCur.second && afterGap <= 0.16f && beforeGap > afterGap * 1.5f) {
                             e = wCur.second
                         }
                     }
@@ -721,24 +840,40 @@ object CaptionTools {
             rawActiveBins[b] || (b > 0 && b < numBins - 1 && rawActiveBins[b - 1] && rawActiveBins[b + 1])
         }
 
-        val fineWindows = detectWindowsFromBins(
+        val rawFineWindows = detectWindowsFromBins(
             activeBins = activeBins,
             binDbs = binDbs,
             binDurationSec = binDurationSec,
             clipDur = clipDur,
-            maxGapBins = 3, // 150ms pause closes a speech sub-window cleanly
+            maxGapBins = 4, // 200ms pause closes a speech sub-window cleanly
             minWindowSec = 0.15f,
-            edgeFloorDb = effectiveSilenceDb + 1.5f
+            edgeFloorDb = effectiveSilenceDb - 2.5f
         )
+        // Apply 45ms acoustic onset lead-in so captions land right when consonants begin instead of 1 bin late
+        val fineWindows = mutableListOf<Pair<Float, Float>>()
+        for ((fs, fe) in rawFineWindows) {
+            val prevEnd = fineWindows.lastOrNull()?.second ?: 0f
+            val leadStart = (fs - 0.045f).coerceAtLeast(prevEnd)
+            fineWindows.add(leadStart to fe.coerceAtLeast(leadStart + 0.15f).coerceAtMost(clipDur))
+        }
+
+        // For ASR phrase slicing, use a generous floor so quiet narrator voices (-28..-33 dB) are never skipped
+        val asrFloorDb = minOf(effectiveSilenceDb, -32.5f)
+        val rawAsrBins = BooleanArray(numBins) { b ->
+            binCounts[b] > 0L && binDbs[b] >= asrFloorDb
+        }
+        val asrActiveBins = BooleanArray(numBins) { b ->
+            rawAsrBins[b] || (b > 0 && b < numBins - 1 && rawAsrBins[b - 1] && rawAsrBins[b + 1])
+        }
 
         val windows = detectWindowsFromBins(
-            activeBins = activeBins,
+            activeBins = asrActiveBins,
             binDbs = binDbs,
             binDurationSec = binDurationSec,
             clipDur = clipDur,
-            maxGapBins = 6, // 300ms pause separates phrase groups
-            minWindowSec = 0.25f,
-            edgeFloorDb = effectiveSilenceDb + 1.0f
+            maxGapBins = 8, // 400ms pause separates phrase groups without dropping quiet speech
+            minWindowSec = 0.20f,
+            edgeFloorDb = asrFloorDb - 2.5f
         )
 
         // Short caption display windows (<= 3.2s)
@@ -880,14 +1015,15 @@ object CaptionTools {
     internal fun computeSpeechContrastDb(voiceBinDbs: FloatArray, userSilenceDb: Int): Float {
         if (voiceBinDbs.isEmpty()) return userSilenceDb.toFloat()
         val sorted = voiceBinDbs.sorted()
-        val p20 = sorted[(sorted.size * 0.20f).toInt().coerceIn(0, sorted.lastIndex)]
-        // Use p72 (conversational speech body) instead of high shout percentiles so normal speech stays intact
+        // Use p08 (true pause/background floor) so fast-paced Shorts with 85-90% speech don't mistake soft narrator voices for silence
+        val p08 = sorted[(sorted.size * 0.08f).toInt().coerceIn(0, sorted.lastIndex)]
         val p72 = sorted[(sorted.size * 0.72f).toInt().coerceIn(0, sorted.lastIndex)]
         val p95 = sorted[(sorted.size * 0.95f).toInt().coerceIn(0, sorted.lastIndex)]
-        val span = p72 - p20
+        val span = p72 - p08
         val userDb = userSilenceDb.toFloat()
-        if (span >= 5.5f && p95 > -50f && p20 > userDb - 4f) {
-            return minOf(p72 - 4.0f, p20 + span * 0.30f).coerceIn(-56f, -12f)
+        // Only lift the gate above userSilenceDb when the true background floor itself is loud (e.g. -28 dB constant gameplay noise)
+        if (span >= 5.5f && p95 > -50f && p08 > -28.5f && p08 > userDb) {
+            return minOf(p72 - 4.0f, p08 + span * 0.30f).coerceIn(-56f, -12f)
         }
         return SignalAnalyzer.computeAdaptiveSilenceDb(voiceBinDbs, userSilenceDb)
     }

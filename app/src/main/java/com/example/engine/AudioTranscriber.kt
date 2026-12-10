@@ -13,6 +13,7 @@ import android.speech.SpeechRecognizer
 import androidx.annotation.RequiresApi
 import com.example.media.MediaProbe
 import com.example.model.CaptionSegment
+import com.example.model.ProviderTelemetry
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -27,7 +28,9 @@ data class ClipTranscriptionResult(
     val segments: List<CaptionSegment>,
     val transcribedCount: Int,
     val statusMessage: String,
-    val usedPlaceholderSlots: Boolean
+    val usedPlaceholderSlots: Boolean,
+    val groqTelemetry: ProviderTelemetry? = null,
+    val usedGroqWhisper: Boolean = false
 )
 
 object AudioTranscriber {
@@ -40,6 +43,7 @@ object AudioTranscriber {
         silenceDb: Int,
         maxWordsPerChunk: Int,
         languageTag: String = "pt-BR",
+        groqApiKey: String = "",
         onProgress: (String) -> Unit = {}
     ): ClipTranscriptionResult {
         val clipDur = (clipEndSec - clipStartSec).coerceAtLeast(0.5f)
@@ -54,6 +58,8 @@ object AudioTranscriber {
             )
         }
 
+        val cleanGroqKey = groqApiKey.trim()
+        val needPcm = cleanGroqKey.isNotEmpty() || Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
         onProgress("Extraindo áudio do clipe...")
         val extracted = CaptionTools.extractSpeechWindowsAndPcm(
             context = context,
@@ -61,8 +67,41 @@ object AudioTranscriber {
             clipStartSec = clipStartSec,
             clipEndSec = clipEndSec,
             silenceDb = silenceDb,
-            capturePcm = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+            capturePcm = needPcm
         )
+
+        var capturedGroqTelemetry: ProviderTelemetry? = null
+        var groqFallbackNote: String? = null
+        if (cleanGroqKey.isNotEmpty() && extracted.fullPcm16kMonoLe.size >= 3200) {
+            onProgress("Sincronizando palavras via Whisper (Groq)...")
+            try {
+                val wavBytes = CaptionTools.encodePcm16kMonoToWavBytes(extracted.fullPcm16kMonoLe, sampleRate = 16000)
+                val whisperRes = CloudAiClipAdvisor.transcribeWavWithGroqWhisper(
+                    apiKey = cleanGroqKey,
+                    wavBytes = wavBytes,
+                    clipDurationSec = clipDur,
+                    maxWordsPerChunk = maxWordsPerChunk,
+                    languageTag = languageTag
+                )
+                capturedGroqTelemetry = whisperRes.telemetry
+                if (whisperRes.segments.isNotEmpty()) {
+                    return ClipTranscriptionResult(
+                        segments = whisperRes.segments,
+                        transcribedCount = whisperRes.segments.size,
+                        statusMessage = "${whisperRes.segments.size} legenda(s) sincronizadas palavra por palavra (${whisperRes.modelUsed})!",
+                        usedPlaceholderSlots = false,
+                        groqTelemetry = capturedGroqTelemetry,
+                        usedGroqWhisper = true
+                    )
+                }
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+                if (t is CloudAiClipAdvisor.AiAnalysisException) {
+                    capturedGroqTelemetry = t.telemetry
+                }
+                groqFallbackNote = "Whisper offline/limite (${t.message?.take(60)}); usando voz local."
+            }
+        }
 
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
             val slots = CaptionTools.buildSpeechSlots(extracted.speechWindows, clipDur)
@@ -168,11 +207,13 @@ object AudioTranscriber {
         }
 
         if (resultSegments.isNotEmpty()) {
+            val suffix = if (groqFallbackNote != null) " ($groqFallbackNote)" else ""
             return ClipTranscriptionResult(
                 segments = resultSegments.sortedBy { it.startSec },
                 transcribedCount = resultSegments.size,
-                statusMessage = "${resultSegments.size} legenda(s) transcrita(s) do áudio do clipe ($transcribedPhraseCount/${phraseWindows.size} falas).",
-                usedPlaceholderSlots = false
+                statusMessage = "${resultSegments.size} legenda(s) transcrita(s) do áudio do clipe ($transcribedPhraseCount/${phraseWindows.size} falas)$suffix.",
+                usedPlaceholderSlots = false,
+                groqTelemetry = capturedGroqTelemetry
             )
         }
 
@@ -189,7 +230,8 @@ object AudioTranscriber {
             segments = slots,
             transcribedCount = 0,
             statusMessage = "$reason Foram criados ${slots.size} tempos em branco para ditar com o microfone de cada linha ou digitar.",
-            usedPlaceholderSlots = true
+            usedPlaceholderSlots = true,
+            groqTelemetry = capturedGroqTelemetry
         )
     }
 
@@ -295,7 +337,7 @@ object AudioTranscriber {
                                     out.write(pcm16kMonoLe, offset, len)
                                     out.flush()
                                     offset += len
-                                    delay(12L)
+                                    delay(16L)
                                 }
                                 // 450ms trailing silence so recognizer endpointing completes cleanly
                                 val silence = ByteArray(14400)

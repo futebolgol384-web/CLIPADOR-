@@ -57,21 +57,31 @@ object CaptionRenderer {
         if (words.isEmpty()) return null
 
         val activeWordIdx = if (style.karaokeHighlight && words.size > 1) {
-            val weights = FloatArray(words.size) { i ->
-                (words[i].count { it.isLetterOrDigit() }.coerceIn(2, 16) + 2).toFloat()
-            }
-            val totalW = weights.sum().coerceAtLeast(1f)
-            val targetW = ((timeRelSec - seg.startSec) / seg.durationSec).coerceIn(0f, 0.9999f) * totalW
-            var acc = 0f
-            var found = words.lastIndex
-            for (i in words.indices) {
-                acc += weights[i]
-                if (targetW < acc) {
-                    found = i
-                    break
+            if (seg.wordTimings.size == words.size) {
+                val matched = seg.wordTimings.indexOfLast { wt ->
+                    timeRelSec >= wt.startSec - 0.02f
                 }
+                when {
+                    matched >= 0 -> matched.coerceIn(0, words.lastIndex)
+                    else -> 0
+                }
+            } else {
+                val weights = FloatArray(words.size) { i ->
+                    (words[i].count { it.isLetterOrDigit() }.coerceIn(2, 16) + 2).toFloat()
+                }
+                val totalW = weights.sum().coerceAtLeast(1f)
+                val targetW = ((timeRelSec - seg.startSec) / seg.durationSec).coerceIn(0f, 0.9999f) * totalW
+                var acc = 0f
+                var found = words.lastIndex
+                for (i in words.indices) {
+                    acc += weights[i]
+                    if (targetW < acc) {
+                        found = i
+                        break
+                    }
+                }
+                found
             }
-            found
         } else if (style.karaokeHighlight) {
             0
         } else {

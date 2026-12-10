@@ -447,16 +447,28 @@ class VnixViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             isTrackingFlow.value = true
             try {
+                val settings = settingsRepository.getSettings()
                 val res = AudioTranscriber.transcribeClipAudio(
                     context = getApplication(),
                     uri = Uri.parse(video.uriString),
                     clipStartSec = startSec,
                     clipEndSec = endSec,
-                    silenceDb = uiState.value.settings.silenceDb,
+                    silenceDb = settings.silenceDb,
                     maxWordsPerChunk = maxWordsPerChunk,
                     languageTag = languageTag,
+                    groqApiKey = settings.groqApiKey,
                     onProgress = onProgress
                 )
+                res.groqTelemetry?.let { tel ->
+                    settingsRepository.saveProviderTelemetry(tel)
+                    if (res.usedGroqWhisper) {
+                        settingsRepository.recordAiUsage(
+                            provider = AiProvider.GROQ,
+                            tokensUsed = 0,
+                            requestsCount = 1
+                        )
+                    }
+                }
                 onResult(res)
                 emitToast(
                     message = res.statusMessage,

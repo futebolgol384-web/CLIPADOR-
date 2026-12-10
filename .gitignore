@@ -10,9 +10,15 @@
 /.idea/assetWizardSettings.xml
 .DS_Store
 /build
+/app/build
+/.build-outputs
+/.aistudio
+/public/assets/aistudio
 /captures
 .externalNativeBuild
 .cxx
 local.properties
 .env
 debug.keystore
+*.apk
+*.aab

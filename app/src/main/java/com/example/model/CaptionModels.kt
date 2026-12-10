@@ -23,11 +23,19 @@ enum class CaptionFontOption(
 }
 
 @Serializable
+data class CaptionWordTiming(
+    val word: String,
+    val startSec: Float,
+    val endSec: Float
+)
+
+@Serializable
 data class CaptionSegment(
     val id: String,
     val startSec: Float,
     val endSec: Float,
-    val text: String
+    val text: String,
+    val wordTimings: List<CaptionWordTiming> = emptyList()
 ) {
     val durationSec: Float get() = (endSec - startSec).coerceAtLeast(0.2f)
 }
@@ -207,6 +215,23 @@ object CaptionStyleHelper {
         )
     }
 
+    private fun shiftWordTimings(
+        seg: CaptionSegment,
+        txt: String,
+        deltaSec: Float,
+        segStart: Float,
+        segEnd: Float
+    ): List<CaptionWordTiming> {
+        if (seg.wordTimings.isEmpty()) return emptyList()
+        val wordsCount = txt.trim().split(Regex("\\s+")).count { it.isNotEmpty() }
+        if (seg.wordTimings.size != wordsCount) return emptyList()
+        return seg.wordTimings.map { wt ->
+            val ws = (wt.startSec + deltaSec).coerceIn(segStart, segEnd)
+            val we = (wt.endSec + deltaSec).coerceIn(ws, segEnd)
+            wt.copy(startSec = ws, endSec = we)
+        }
+    }
+
     fun clampSegments(segments: List<CaptionSegment>, maxDurationSec: Float): List<CaptionSegment> {
         val safeMax = maxDurationSec.coerceAtLeast(0.5f)
         return segments
@@ -216,7 +241,12 @@ object CaptionStyleHelper {
                 if (seg.endSec <= 0.05f || seg.startSec >= safeMax - 0.05f) return@mapNotNull null
                 val s = seg.startSec.coerceIn(0f, (safeMax - 0.2f).coerceAtLeast(0f))
                 val e = seg.endSec.coerceIn(s + 0.2f, safeMax)
-                seg.copy(startSec = s, endSec = e, text = txt)
+                seg.copy(
+                    startSec = s,
+                    endSec = e,
+                    text = txt,
+                    wordTimings = shiftWordTimings(seg, txt, 0f, s, e)
+                )
             }
             .sortedBy { it.startSec }
     }
@@ -242,7 +272,11 @@ object CaptionStyleHelper {
                 }
                 val s = shiftedStart.coerceIn(0f, (safeDur - 0.2f).coerceAtLeast(0f))
                 val e = shiftedEnd.coerceIn(s + 0.2f, safeDur)
-                seg.copy(startSec = s, endSec = e)
+                seg.copy(
+                    startSec = s,
+                    endSec = e,
+                    wordTimings = shiftWordTimings(seg, seg.text, delta, s, e)
+                )
             }
             .sortedBy { it.startSec }
     }
@@ -267,7 +301,14 @@ object CaptionStyleHelper {
             val rawStart = seg.startSec + deltaSec
             val ns = rawStart.coerceIn(minStart, (safeEnd - 0.20f).coerceAtLeast(minStart))
             val ne = (ns + origDur).coerceIn((ns + 0.20f).coerceAtMost(safeEnd), safeEnd)
-            shifted.add(seg.copy(startSec = ns, endSec = ne))
+            val actualDelta = ns - seg.startSec
+            shifted.add(
+                seg.copy(
+                    startSec = ns,
+                    endSec = ne,
+                    wordTimings = shiftWordTimings(seg, seg.text, actualDelta, ns, ne)
+                )
+            )
         }
         return shifted
     }
