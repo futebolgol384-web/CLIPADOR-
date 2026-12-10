@@ -209,9 +209,9 @@ fun AiLabScreen(
                     ) {
                         Text(
                             text = if (selectedProvider == AiProvider.GROQ) {
-                                "Recomendado para áudio + legendas sincronizadas: crie sua chave grátis em ${selectedProvider.hintUrl} (usa Whisper + Llama 3.3)."
+                                "Recomendado para áudio + legendas sincronizadas: crie sua chave grátis em ${selectedProvider.hintUrl} (usa Whisper + Llama)."
                             } else {
-                                "Alternativa do Google: crie sua chave grátis em ${selectedProvider.hintUrl} (usa Gemini 2.5 Flash direto no áudio)."
+                                "Alternativa do Google: crie sua chave grátis em ${selectedProvider.hintUrl} (usa Gemini Flash direto no áudio)."
                             },
                             style = MaterialTheme.typography.labelSmall,
                             color = VnixCyan,

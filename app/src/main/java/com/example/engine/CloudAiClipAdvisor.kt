@@ -135,11 +135,11 @@ object CloudAiClipAdvisor {
     )
 
     private val FALLBACK_GEMINI_MODELS = listOf(
-        "gemini-2.5-flash",
         "gemini-3.5-flash-lite",
+        "gemini-3.8-flash",
         "gemini-2.5-flash-lite",
         "gemini-2.0-flash",
-        "gemini-3.8-flash"
+        "gemini-2.5-flash"
     )
 
     private fun runGroqPipeline(
@@ -372,7 +372,7 @@ object CloudAiClipAdvisor {
             })
         }
 
-        val requestBody = buildJsonObject {
+        val requestBodyJson = buildJsonObject {
             put("contents", buildJsonArray {
                 add(buildJsonObject {
                     put("parts", partsJson)
@@ -384,18 +384,44 @@ object CloudAiClipAdvisor {
             })
         }.toString()
 
+        val requestBodyPlain = buildJsonObject {
+            put("contents", buildJsonArray {
+                add(buildJsonObject {
+                    put("parts", partsJson)
+                })
+            })
+            put("generationConfig", buildJsonObject {
+                put("temperature", 0.3)
+            })
+        }.toString()
+
         var rawResponse: String? = null
         var usedModel = geminiModels.first()
         var lastErr: Throwable? = null
 
         for (modelId in geminiModels) {
+            onProgress("Testando modelo $modelId...")
             try {
-                rawResponse = postJson(
-                    urlStr = "https://generativelanguage.googleapis.com/v1beta/models/$modelId:generateContent",
-                    headers = mapOf("x-goog-api-key" to apiKey),
-                    bodyJson = requestBody,
-                    providerName = "Gemini"
-                )
+                rawResponse = try {
+                    postJson(
+                        urlStr = "https://generativelanguage.googleapis.com/v1beta/models/$modelId:generateContent",
+                        headers = mapOf("x-goog-api-key" to apiKey),
+                        bodyJson = requestBodyJson,
+                        providerName = "Gemini"
+                    )
+                } catch (e: CloudHttpException) {
+                    val lower = e.rawBody.lowercase()
+                    if (e.httpCode == 400 && (lower.contains("responsemimetype") || lower.contains("json"))) {
+                        postJson(
+                            urlStr = "https://generativelanguage.googleapis.com/v1beta/models/$modelId:generateContent",
+                            headers = mapOf("x-goog-api-key" to apiKey),
+                            bodyJson = requestBodyPlain,
+                            providerName = "Gemini"
+                        )
+                    } else {
+                        throw e
+                    }
+                }
                 usedModel = modelId
                 break
             } catch (e: CloudHttpException) {
@@ -461,6 +487,10 @@ object CloudAiClipAdvisor {
         }
         filtered.forEach { id ->
             if (id !in ordered) ordered.add(id)
+        }
+        // Always keep fallback candidates at the end in case /v1beta/models omits newer aliases
+        FALLBACK_GEMINI_MODELS.forEach { pref ->
+            if (pref !in ordered) ordered.add(pref)
         }
         return ordered
     }
