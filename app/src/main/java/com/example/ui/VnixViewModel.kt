@@ -19,11 +19,14 @@ import com.example.engine.CaptionAiGenerator
 import com.example.engine.CaptionAiResult
 import com.example.engine.CaptionTools
 import com.example.engine.ClipTranscriptionResult
+import com.example.engine.CloudAiClipAdvisor
 import com.example.engine.MotionTracker
 import com.example.engine.PlaceholderCaptionAiGenerator
 import com.example.engine.SignalAnalyzer
 import com.example.media.MediaProbe
 import com.example.media.VideoExporter
+import com.example.model.AiLabAnalysisResult
+import com.example.model.AiProvider
 import com.example.model.AnalysisFocusMode
 import com.example.model.AnalysisResultData
 import com.example.model.CaptionSegment
@@ -57,6 +60,13 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
 
+data class AiLabUiState(
+    val isLoading: Boolean = false,
+    val statusMessage: String = "",
+    val errorMessage: String? = null,
+    val result: AiLabAnalysisResult? = null
+)
+
 data class VnixUiState(
     val videos: List<VideoEntity> = emptyList(),
     val clips: List<ClipEntity> = emptyList(),
@@ -68,7 +78,8 @@ data class VnixUiState(
     val activeAnalysis: AnalysisResultData? = null,
     val activeTrack: List<TrackKeyframe> = emptyList(),
     val isTrackingMotion: Boolean = false,
-    val capabilities: DeviceCapabilities? = null
+    val capabilities: DeviceCapabilities? = null,
+    val aiLabState: AiLabUiState = AiLabUiState()
 ) {
     val activeVideo: VideoEntity?
         get() = videos.firstOrNull { it.id == activeVideoId } ?: videos.firstOrNull()
@@ -110,6 +121,8 @@ class VnixViewModel(application: Application) : AndroidViewModel(application) {
     private val isTrackingFlow = MutableStateFlow(false)
     private val jobsFlow = MutableStateFlow<List<StudioJob>>(emptyList())
     private val capabilitiesFlow = MutableStateFlow<DeviceCapabilities?>(null)
+    private val aiLabStateFlow = MutableStateFlow(AiLabUiState())
+    private var aiLabJob: Job? = null
 
     private val _events = MutableSharedFlow<StudioEvent>(extraBufferCapacity = 16)
     val events: SharedFlow<StudioEvent> = _events.asSharedFlow()
@@ -140,8 +153,9 @@ class VnixViewModel(application: Application) : AndroidViewModel(application) {
     val uiState: StateFlow<VnixUiState> = combine(
         baseDataFlow,
         selectionFlow,
-        capabilitiesFlow
-    ) { data, sel, caps ->
+        capabilitiesFlow,
+        aiLabStateFlow
+    ) { data, sel, caps, aiLab ->
         val resolvedVideoId = sel.videoId?.takeIf { id -> data.videos.any { it.id == id } }
             ?: data.videos.firstOrNull()?.id
         val resolvedVideo = data.videos.firstOrNull { it.id == resolvedVideoId }
@@ -159,7 +173,8 @@ class VnixViewModel(application: Application) : AndroidViewModel(application) {
             activeAnalysis = analysis,
             activeTrack = sel.track,
             isTrackingMotion = sel.tracking,
-            capabilities = caps
+            capabilities = caps,
+            aiLabState = aiLab
         )
     }.stateIn(
         scope = viewModelScope,
@@ -768,6 +783,143 @@ class VnixViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             settingsRepository.updateSettings(newSettings)
             emitToast("Configurações salvas!")
+        }
+    }
+
+    fun updateAiConfig(provider: AiProvider, groqKey: String, geminiKey: String) {
+        viewModelScope.launch {
+            val current = settingsRepository.getSettings()
+            settingsRepository.updateSettings(
+                current.copy(
+                    aiProvider = provider,
+                    groqApiKey = groqKey.trim(),
+                    geminiApiKey = geminiKey.trim()
+                )
+            )
+            emitToast("Configuração de IA (${provider.label}) salva no aparelho!")
+        }
+    }
+
+    fun clearAiKey(provider: AiProvider) {
+        viewModelScope.launch {
+            val current = settingsRepository.getSettings()
+            val updated = when (provider) {
+                AiProvider.GROQ -> current.copy(groqApiKey = "")
+                AiProvider.GEMINI -> current.copy(geminiApiKey = "")
+            }
+            settingsRepository.updateSettings(updated)
+            emitToast("Chave da ${provider.label} removida.")
+        }
+    }
+
+    fun analyzeClipWithAi(
+        clipId: String,
+        languageTag: String = "pt",
+        maxWordsPerCaption: Int = 3
+    ) {
+        val clip = uiState.value.clips.firstOrNull { it.id == clipId } ?: run {
+            emitToast("Selecione um clipe válido para testar na IA.", isError = true)
+            return
+        }
+        val video = uiState.value.videos.firstOrNull { it.id == clip.videoId } ?: run {
+            emitToast("Vídeo de origem do clipe não encontrado.", isError = true)
+            return
+        }
+        aiLabJob?.cancel()
+        aiLabJob = viewModelScope.launch {
+            val settings = settingsRepository.getSettings()
+            val provider = settings.aiProvider
+            val apiKey = settings.activeApiKey
+            if (apiKey.isBlank()) {
+                val msg = "Cole e salve sua chave da API (${provider.label}) antes de testar."
+                aiLabStateFlow.update {
+                    it.copy(isLoading = false, statusMessage = "", errorMessage = msg)
+                }
+                emitToast(msg, isError = true)
+                return@launch
+            }
+
+            aiLabStateFlow.update {
+                it.copy(
+                    isLoading = true,
+                    statusMessage = "Preparando áudio do clipe...",
+                    errorMessage = null
+                )
+            }
+
+            try {
+                val res = CloudAiClipAdvisor.analyzeClipWithCloudAi(
+                    context = getApplication(),
+                    provider = provider,
+                    apiKey = apiKey,
+                    video = video,
+                    clip = clip,
+                    languageTag = languageTag,
+                    maxWordsPerCaption = maxWordsPerCaption,
+                    silenceDb = settings.silenceDb,
+                    onProgress = { msg ->
+                        aiLabStateFlow.update { state -> state.copy(statusMessage = msg) }
+                    }
+                )
+                aiLabStateFlow.value = AiLabUiState(
+                    isLoading = false,
+                    statusMessage = "Concluído!",
+                    errorMessage = null,
+                    result = res
+                )
+                emitToast("Análise da IA concluída (Nota ${res.viralScore}/100)!")
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+                val msg = t.message ?: "Falha ao consultar a API de IA."
+                aiLabStateFlow.update {
+                    it.copy(
+                        isLoading = false,
+                        statusMessage = "",
+                        errorMessage = msg
+                    )
+                }
+                emitToast(msg, isError = true)
+            }
+        }
+    }
+
+    fun applyAiTitleToClip(clipId: String, newTitle: String) {
+        val cleanTitle = newTitle.trim().take(80)
+        if (cleanTitle.isBlank()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val existing = repository.getClip(clipId) ?: return@launch
+            repository.saveClip(existing.copy(title = cleanTitle))
+            aiLabStateFlow.update { cur ->
+                val res = cur.result
+                if (res != null && res.clipId == clipId) {
+                    cur.copy(result = res.copy(clipTitle = cleanTitle))
+                } else cur
+            }
+            emitToast("Título \"$cleanTitle\" aplicado no clipe!")
+        }
+    }
+
+    fun applyAiCaptionsToClip(clipId: String, captions: List<CaptionSegment>) {
+        if (captions.isEmpty()) {
+            emitToast("Nenhuma legenda gerada pela IA para aplicar.", isError = true)
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val existing = repository.getClip(clipId) ?: return@launch
+            val dur = (existing.endSec - existing.startSec).coerceAtLeast(0.5f)
+            val clamped = CaptionStyleHelper.clampSegments(captions, dur)
+            val currentStyle = repository.decodeCaptionStyle(existing.captionStyleJson)
+            val enabledStyle = currentStyle.copy(enabled = true)
+            repository.saveClip(
+                existing.copy(
+                    captionsJson = repository.encodeCaptions(clamped),
+                    captionStyleJson = repository.encodeCaptionStyle(enabledStyle)
+                )
+            )
+            withContext(Dispatchers.Main) {
+                selectClip(existing.id)
+            }
+            emitToast("${clamped.size} legendas da IA aplicadas e ativadas no clipe!")
         }
     }
 

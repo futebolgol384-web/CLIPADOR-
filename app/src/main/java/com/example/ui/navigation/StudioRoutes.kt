@@ -2,11 +2,13 @@ package com.example.ui.navigation
 
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Analytics
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.ContentCut
 import androidx.compose.material.icons.filled.Dashboard
 import androidx.compose.material.icons.filled.FileDownload
 import androidx.compose.material.icons.filled.RocketLaunch
 import androidx.compose.material.icons.outlined.Analytics
+import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.ContentCut
 import androidx.compose.material.icons.outlined.Dashboard
 import androidx.compose.material.icons.outlined.FileDownload
@@ -17,6 +19,7 @@ import kotlinx.serialization.Serializable
 @Serializable data object DashboardRoute
 @Serializable data object ImportRoute
 @Serializable data object AnalysisRoute
+@Serializable data object AiLabRoute
 @Serializable data object EditorRoute
 @Serializable data object ExportsRoute
 
@@ -49,6 +52,13 @@ val studioTabs = listOf(
         testTag = "nav_analysis",
         selectedIcon = Icons.Filled.Analytics,
         unselectedIcon = Icons.Outlined.Analytics
+    ),
+    StudioTab(
+        route = AiLabRoute,
+        label = "IA",
+        testTag = "nav_ai_lab",
+        selectedIcon = Icons.Filled.AutoAwesome,
+        unselectedIcon = Icons.Outlined.AutoAwesome
     ),
     StudioTab(
         route = EditorRoute,

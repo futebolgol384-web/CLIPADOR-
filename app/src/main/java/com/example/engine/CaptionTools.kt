@@ -301,7 +301,8 @@ object CaptionTools {
     data class ExtractedClipAudio(
         val clipDurationSec: Float,
         val speechWindows: List<Pair<Float, Float>>,
-        val phrasePcmWindows: List<SpeechWindowPcm>
+        val phrasePcmWindows: List<SpeechWindowPcm>,
+        val fullPcm16kMonoLe: ByteArray = ByteArray(0)
     )
 
     /**
@@ -346,8 +347,8 @@ object CaptionTools {
         val numBins = ceil((clipDur / binDurationSec).toDouble()).toInt().coerceIn(4, 3600)
         val binSumSq = DoubleArray(numBins)
         val binCounts = LongArray(numBins)
-        val pcmOut = if (capturePcm) java.io.ByteArrayOutputStream(32000 * clipDur.toInt().coerceIn(1, 90)) else null
-        val maxPcmBytes = 32000 * 90 // Cap at ~90s of 16kHz mono 16-bit PCM
+        val pcmOut = if (capturePcm) java.io.ByteArrayOutputStream(32000 * clipDur.toInt().coerceIn(1, 180)) else null
+        val maxPcmBytes = 32000 * 180 // Cap at ~180s (~5.76 MB) of 16kHz mono 16-bit PCM
 
         val extractor = MediaExtractor()
         var codec: MediaCodec? = null
@@ -570,45 +571,43 @@ object CaptionTools {
             }
         }
 
+        val capturedFullPcm = pcmOut?.toByteArray() ?: ByteArray(0)
         val phrasePcm = mutableListOf<SpeechWindowPcm>()
-        if (pcmOut != null) {
-            val fullPcm = pcmOut.toByteArray()
-            if (fullPcm.size >= 3200) {
-                val phraseRanges = buildAsrPhraseSpecs(
-                    rawWindows = windows,
-                    clipDur = clipDur,
-                    binDbs = binDbs,
-                    binDurationSec = binDurationSec
-                )
-                for (spec in phraseRanges) {
-                    val ps = spec.asrStartSec
-                    val pe = spec.asrEndSec
-                    val startByte = ((ps * 16000f).toInt() * 2).coerceIn(0, fullPcm.size).let { it and 0x7FFFFFFE }
-                    val endByte = ((pe * 16000f).toInt() * 2).coerceIn(startByte, fullPcm.size).let { it and 0x7FFFFFFE }
-                    if (endByte - startByte >= 3200) {
-                        val subWindowsInPhrase = fineWindows.mapNotNull { (fs, fe) ->
-                            val cs = max(fs, spec.coreStartSec)
-                            val ce = minOf(fe, spec.coreEndSec)
-                            if (ce - cs >= 0.15f) cs to ce else null
-                        }.ifEmpty {
-                            listOf(spec.coreStartSec to spec.coreEndSec)
-                        }
-                        val energyOriginSec = subWindowsInPhrase.first().first
-                        val energyEndSec = subWindowsInPhrase.last().second
-                        val eBinStart = (energyOriginSec / binDurationSec).toInt().coerceIn(0, syllableActivityBins.lastIndex)
-                        val eBinEnd = ((energyEndSec - 0.001f) / binDurationSec).toInt().coerceIn(eBinStart, syllableActivityBins.lastIndex)
-                        val slicedEnergy = syllableActivityBins.copyOfRange(eBinStart, eBinEnd + 1)
-                        phrasePcm.add(
-                            SpeechWindowPcm(
-                                startSec = ps,
-                                endSec = pe,
-                                pcm16kMonoLe = fullPcm.copyOfRange(startByte, endByte),
-                                fineSpeechWindows = subWindowsInPhrase,
-                                voiceEnergyBins = slicedEnergy,
-                                binDurationSec = binDurationSec
-                            )
-                        )
+        if (capturedFullPcm.size >= 3200) {
+            val phraseRanges = buildAsrPhraseSpecs(
+                rawWindows = windows,
+                clipDur = clipDur,
+                binDbs = binDbs,
+                binDurationSec = binDurationSec
+            )
+            for (spec in phraseRanges) {
+                val ps = spec.asrStartSec
+                val pe = spec.asrEndSec
+                val startByte = ((ps * 16000f).toInt() * 2).coerceIn(0, capturedFullPcm.size).let { it and 0x7FFFFFFE }
+                val endByte = ((pe * 16000f).toInt() * 2).coerceIn(startByte, capturedFullPcm.size).let { it and 0x7FFFFFFE }
+                if (endByte - startByte >= 3200) {
+                    val subWindowsInPhrase = fineWindows.mapNotNull { (fs, fe) ->
+                        val cs = max(fs, spec.coreStartSec)
+                        val ce = minOf(fe, spec.coreEndSec)
+                        if (ce - cs >= 0.15f) cs to ce else null
+                    }.ifEmpty {
+                        listOf(spec.coreStartSec to spec.coreEndSec)
                     }
+                    val energyOriginSec = subWindowsInPhrase.first().first
+                    val energyEndSec = subWindowsInPhrase.last().second
+                    val eBinStart = (energyOriginSec / binDurationSec).toInt().coerceIn(0, syllableActivityBins.lastIndex)
+                    val eBinEnd = ((energyEndSec - 0.001f) / binDurationSec).toInt().coerceIn(eBinStart, syllableActivityBins.lastIndex)
+                    val slicedEnergy = syllableActivityBins.copyOfRange(eBinStart, eBinEnd + 1)
+                    phrasePcm.add(
+                        SpeechWindowPcm(
+                            startSec = ps,
+                            endSec = pe,
+                            pcm16kMonoLe = capturedFullPcm.copyOfRange(startByte, endByte),
+                            fineSpeechWindows = subWindowsInPhrase,
+                            voiceEnergyBins = slicedEnergy,
+                            binDurationSec = binDurationSec
+                        )
+                    )
                 }
             }
         }
@@ -616,8 +615,77 @@ object CaptionTools {
         ExtractedClipAudio(
             clipDurationSec = clipDur,
             speechWindows = splitWindows,
-            phrasePcmWindows = phrasePcm
+            phrasePcmWindows = phrasePcm,
+            fullPcm16kMonoLe = capturedFullPcm
         )
+    }
+
+    /**
+     * Wraps 16kHz 16-bit mono little-endian PCM into a standard 44-byte RIFF/WAVE container.
+     */
+    fun encodePcm16kMonoToWavBytes(
+        pcm16kMonoLe: ByteArray,
+        sampleRate: Int = 16000
+    ): ByteArray {
+        val dataSize = pcm16kMonoLe.size
+        val channels = 1
+        val bitsPerSample = 16
+        val byteRate = sampleRate * channels * bitsPerSample / 8
+        val blockAlign = channels * bitsPerSample / 8
+        val riffChunkSize = 36 + dataSize
+        val out = ByteArray(44 + dataSize)
+
+        fun writeAscii(offset: Int, text: String) {
+            for (i in text.indices) out[offset + i] = text[i].code.toByte()
+        }
+        fun writeIntLe(offset: Int, value: Int) {
+            out[offset] = (value and 0xFF).toByte()
+            out[offset + 1] = ((value ushr 8) and 0xFF).toByte()
+            out[offset + 2] = ((value ushr 16) and 0xFF).toByte()
+            out[offset + 3] = ((value ushr 24) and 0xFF).toByte()
+        }
+        fun writeShortLe(offset: Int, value: Int) {
+            out[offset] = (value and 0xFF).toByte()
+            out[offset + 1] = ((value ushr 8) and 0xFF).toByte()
+        }
+
+        writeAscii(0, "RIFF")
+        writeIntLe(4, riffChunkSize)
+        writeAscii(8, "WAVE")
+        writeAscii(12, "fmt ")
+        writeIntLe(16, 16) // PCM fmt chunk size
+        writeShortLe(20, 1) // AudioFormat = 1 (PCM)
+        writeShortLe(22, channels)
+        writeIntLe(24, sampleRate)
+        writeIntLe(28, byteRate)
+        writeShortLe(32, blockAlign)
+        writeShortLe(34, bitsPerSample)
+        writeAscii(36, "data")
+        writeIntLe(40, dataSize)
+        System.arraycopy(pcm16kMonoLe, 0, out, 44, dataSize)
+        return out
+    }
+
+    /**
+     * Extracts [clipStartSec..clipEndSec] as a compact 16kHz mono WAV byte array ready for cloud ASR/AI upload.
+     */
+    suspend fun extractClipWavBytes(
+        context: Context,
+        uri: Uri,
+        clipStartSec: Float,
+        clipEndSec: Float,
+        silenceDb: Int = -34
+    ): ByteArray? = withContext(Dispatchers.IO) {
+        val extracted = extractSpeechWindowsAndPcm(
+            context = context,
+            uri = uri,
+            clipStartSec = clipStartSec,
+            clipEndSec = clipEndSec,
+            silenceDb = silenceDb,
+            capturePcm = true
+        )
+        if (extracted.fullPcm16kMonoLe.size < 3200) return@withContext null
+        encodePcm16kMonoToWavBytes(extracted.fullPcm16kMonoLe, sampleRate = 16000)
     }
 
     internal fun computeSpeechContrastDb(voiceBinDbs: FloatArray, userSilenceDb: Int): Float {

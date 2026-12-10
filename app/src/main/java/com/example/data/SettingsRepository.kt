@@ -9,6 +9,7 @@ import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.model.AiProvider
 import com.example.model.AnalysisFocusMode
 import com.example.model.EncodeQualityPreset
 import com.example.model.StudioSettings
@@ -32,6 +33,9 @@ class SettingsRepository(private val context: Context) {
         val ANALYSIS_FOCUS = stringPreferencesKey("analysis_focus")
         val AUTO_SAVE_GALLERY = booleanPreferencesKey("auto_save_gallery")
         val LITE_MODE = booleanPreferencesKey("lite_mode")
+        val AI_PROVIDER = stringPreferencesKey("ai_provider")
+        val GROQ_API_KEY = stringPreferencesKey("groq_api_key")
+        val GEMINI_API_KEY = stringPreferencesKey("gemini_api_key")
     }
 
     val settingsFlow: Flow<StudioSettings> = context.settingsDataStore.data.map { prefs ->
@@ -45,7 +49,10 @@ class SettingsRepository(private val context: Context) {
             maxAutoClips = (prefs[Keys.MAX_AUTO_CLIPS] ?: 8).coerceIn(1, 20),
             analysisFocus = AnalysisFocusMode.fromId(prefs[Keys.ANALYSIS_FOCUS] ?: "balanced"),
             autoSaveGallery = prefs[Keys.AUTO_SAVE_GALLERY] ?: true,
-            liteMode = prefs[Keys.LITE_MODE] ?: false
+            liteMode = prefs[Keys.LITE_MODE] ?: false,
+            aiProvider = AiProvider.fromId(prefs[Keys.AI_PROVIDER] ?: "groq"),
+            groqApiKey = prefs[Keys.GROQ_API_KEY] ?: "",
+            geminiApiKey = prefs[Keys.GEMINI_API_KEY] ?: ""
         )
     }
 
@@ -63,6 +70,9 @@ class SettingsRepository(private val context: Context) {
             prefs[Keys.ANALYSIS_FOCUS] = settings.analysisFocus.id
             prefs[Keys.AUTO_SAVE_GALLERY] = settings.autoSaveGallery
             prefs[Keys.LITE_MODE] = settings.liteMode
+            prefs[Keys.AI_PROVIDER] = settings.aiProvider.id
+            prefs[Keys.GROQ_API_KEY] = settings.groqApiKey.trim()
+            prefs[Keys.GEMINI_API_KEY] = settings.geminiApiKey.trim()
         }
     }
 }

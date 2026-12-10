@@ -1,6 +1,8 @@
 package com.example
 
+import com.example.data.ClipEntity
 import com.example.engine.CaptionTools
+import com.example.engine.CloudAiClipAdvisor
 import com.example.engine.MotionTracker
 import com.example.engine.SignalAnalyzer
 import com.example.media.CaptionRenderer
@@ -654,5 +656,99 @@ class VnixEngineUnitTest {
             assertEquals(outAspect / 0.50f, (fAfter.width * srcW) / (fAfter.height * srcH), 0.02f)
             assertEquals(outAspect / 0.50f, (gAfter.width * srcW) / (gAfter.height * srcH), 0.02f)
         }
+    }
+
+    @Test
+    fun captionTools_encodesValid16kMonoWavHeader() {
+        val pcm = ByteArray(1600) { i -> (i % 127).toByte() }
+        val wav = CaptionTools.encodePcm16kMonoToWavBytes(pcm, sampleRate = 16000)
+        assertEquals(44 + pcm.size, wav.size)
+        assertEquals("RIFF", String(wav, 0, 4, Charsets.US_ASCII))
+        assertEquals("WAVE", String(wav, 8, 4, Charsets.US_ASCII))
+        assertEquals("fmt ", String(wav, 12, 4, Charsets.US_ASCII))
+        assertEquals("data", String(wav, 36, 4, Charsets.US_ASCII))
+        val sampleRateLe = (wav[24].toInt() and 0xFF) or
+            ((wav[25].toInt() and 0xFF) shl 8) or
+            ((wav[26].toInt() and 0xFF) shl 16) or
+            ((wav[27].toInt() and 0xFF) shl 24)
+        assertEquals(16000, sampleRateLe)
+        val dataSizeLe = (wav[40].toInt() and 0xFF) or
+            ((wav[41].toInt() and 0xFF) shl 8) or
+            ((wav[42].toInt() and 0xFF) shl 16) or
+            ((wav[43].toInt() and 0xFF) shl 24)
+        assertEquals(pcm.size, dataSizeLe)
+        assertEquals(pcm[42], wav[44 + 42])
+    }
+
+    @Test
+    fun cloudAiAdvisor_parsesWhisperWordTimestampsAndEditorialJson() {
+        val whisperJson = """
+            {
+              "text": "Olha essa jogada absurda agora",
+              "words": [
+                {"word": "Olha", "start": 0.40, "end": 0.72},
+                {"word": "essa", "start": 0.74, "end": 0.98},
+                {"word": "jogada", "start": 1.00, "end": 1.45},
+                {"word": "absurda", "start": 2.15, "end": 2.70},
+                {"word": "agora!", "start": 2.75, "end": 3.15}
+              ]
+            }
+        """.trimIndent()
+
+        val (transcript, wordCaptions) = CloudAiClipAdvisor.parseWhisperVerboseJsonToCaptions(
+            rawJson = whisperJson,
+            clipDurationSec = 10f,
+            maxWordsPerChunk = 3
+        )
+        assertEquals("Olha essa jogada absurda agora", transcript)
+        assertEquals(2, wordCaptions.size)
+        assertEquals("Olha essa jogada", wordCaptions[0].text)
+        assertEquals(0.40f, wordCaptions[0].startSec, 0.01f)
+        assertEquals(1.45f, wordCaptions[0].endSec, 0.01f)
+        assertEquals("absurda agora!", wordCaptions[1].text)
+        assertEquals(2.15f, wordCaptions[1].startSec, 0.01f)
+        assertEquals(3.15f, wordCaptions[1].endSec, 0.01f)
+
+        val clip = ClipEntity(
+            id = "clip_1",
+            videoId = "vid_1",
+            title = "Clipe 1",
+            origin = "auto",
+            startSec = 10f,
+            endSec = 25f
+        )
+        val fencedEditorialJson = """
+            ```json
+            {
+              "viralScore": 89,
+              "verdictSummary": "Reação forte logo no início e boa clareza de fala.",
+              "improvementTips": ["Corte 0.5s antes do grito", "Use legenda amarela grande"],
+              "suggestedTitles": ["ELE NÃO ESPERAVA ISSO!", "JOGADA INSANA NO FINAL", "REAÇÃO ABSURDA"],
+              "suggestedPostCaption": "O final surpreendeu todo mundo!",
+              "hashtags": ["shorts", "#gameplay", "viral clip"],
+              "captions": [
+                {"startSec": 0.5, "endSec": 1.8, "text": "Olha o que ele fez"},
+                {"startSec": 2.0, "endSec": 3.2, "text": "Foi inacreditável"}
+              ]
+            }
+            ```
+        """.trimIndent()
+
+        val review = CloudAiClipAdvisor.parseEditorialReviewJson(
+            rawJson = fencedEditorialJson,
+            clip = clip,
+            providerLabel = "Google Gemini 2.5 Flash",
+            fallbackTranscript = "",
+            overrideCaptions = emptyList(),
+            clipDurationSec = 15f
+        )
+        assertEquals(89, review.viralScore)
+        assertEquals(3, review.suggestedTitles.size)
+        assertEquals("ELE NÃO ESPERAVA ISSO!", review.suggestedTitles.first())
+        assertTrue(review.hashtags.contains("#shorts"))
+        assertTrue(review.hashtags.contains("#gameplay"))
+        assertTrue(review.hashtags.contains("#viralclip"))
+        assertEquals(2, review.captions.size)
+        assertEquals("Olha o que ele fez", review.captions[0].text)
     }
 }

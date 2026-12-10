@@ -42,7 +42,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavDestination.Companion.hasRoute
 import androidx.navigation.NavGraph.Companion.findStartDestination
@@ -55,12 +57,14 @@ import com.example.ui.StudioEvent
 import com.example.ui.VnixViewModel
 import com.example.ui.components.ActiveJobBanner
 import com.example.ui.components.VnixTopBar
+import com.example.ui.navigation.AiLabRoute
 import com.example.ui.navigation.AnalysisRoute
 import com.example.ui.navigation.DashboardRoute
 import com.example.ui.navigation.EditorRoute
 import com.example.ui.navigation.ExportsRoute
 import com.example.ui.navigation.ImportRoute
 import com.example.ui.navigation.studioTabs
+import com.example.ui.screens.AiLabScreen
 import com.example.ui.screens.AnalysisScreen
 import com.example.ui.screens.DashboardScreen
 import com.example.ui.screens.EditorScreen
@@ -181,7 +185,15 @@ fun VnixStudioApp(viewModel: VnixViewModel) {
                                         contentDescription = tab.label
                                     )
                                 },
-                                label = { Text(tab.label, maxLines = 1) },
+                                label = {
+                                    Text(
+                                        text = tab.label,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        fontSize = 10.sp,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                },
                                 colors = NavigationBarItemDefaults.colors(
                                     selectedIconColor = VnixCyan,
                                     selectedTextColor = VnixCyan,
@@ -296,6 +308,34 @@ fun VnixStudioApp(viewModel: VnixViewModel) {
                                     },
                                     onDeleteClip = { clipId -> viewModel.deleteClip(clipId) },
                                     onGoToExports = { navigateToTab(ExportsRoute) },
+                                    onGoToImport = { navigateToTab(ImportRoute) }
+                                )
+                            }
+
+                            composable<AiLabRoute> {
+                                AiLabScreen(
+                                    uiState = uiState,
+                                    onSelectVideo = { vidId -> viewModel.selectVideo(vidId) },
+                                    onSelectClip = { clipId -> viewModel.selectClip(clipId) },
+                                    onSaveAiConfig = { provider, groqKey, geminiKey ->
+                                        viewModel.updateAiConfig(provider, groqKey, geminiKey)
+                                    },
+                                    onClearAiKey = { provider -> viewModel.clearAiKey(provider) },
+                                    onAnalyzeClipWithAi = { clipId, lang, maxWords ->
+                                        viewModel.analyzeClipWithAi(clipId, lang, maxWords)
+                                    },
+                                    onApplyTitleToClip = { clipId, title ->
+                                        viewModel.applyAiTitleToClip(clipId, title)
+                                    },
+                                    onApplyCaptionsToClip = { clipId, captions ->
+                                        viewModel.applyAiCaptionsToClip(clipId, captions)
+                                    },
+                                    onOpenClipInEditor = { clipId ->
+                                        viewModel.selectClip(clipId)
+                                        navigateToTab(EditorRoute)
+                                    },
+                                    onCopyHashtagsFeedback = { msg -> viewModel.emitToast(msg) },
+                                    onGoToAnalysis = { navigateToTab(AnalysisRoute) },
                                     onGoToImport = { navigateToTab(ImportRoute) }
                                 )
                             }

@@ -115,6 +115,33 @@ enum class AnalysisFocusMode(
     }
 }
 
+enum class AiProvider(
+    val id: String,
+    val label: String,
+    val hintUrl: String
+) {
+    GROQ("groq", "Groq (Whisper + IA)", "console.groq.com/keys"),
+    GEMINI("gemini", "Google Gemini", "aistudio.google.com/apikey");
+
+    companion object {
+        fun fromId(id: String): AiProvider = entries.firstOrNull { it.id == id } ?: GROQ
+    }
+}
+
+data class AiLabAnalysisResult(
+    val clipId: String,
+    val clipTitle: String,
+    val providerLabel: String,
+    val viralScore: Int,
+    val verdictSummary: String,
+    val improvementTips: List<String>,
+    val suggestedTitles: List<String>,
+    val suggestedPostCaption: String,
+    val hashtags: List<String>,
+    val transcriptText: String,
+    val captions: List<CaptionSegment>
+)
+
 data class StudioSettings(
     val encodePreset: EncodeQualityPreset = EncodeQualityPreset.BALANCED,
     val defaultResolution: VideoResolution = VideoResolution.HD_720,
@@ -125,8 +152,17 @@ data class StudioSettings(
     val maxAutoClips: Int = 8,
     val analysisFocus: AnalysisFocusMode = AnalysisFocusMode.BALANCED,
     val autoSaveGallery: Boolean = true,
-    val liteMode: Boolean = false
-)
+    val liteMode: Boolean = false,
+    val aiProvider: AiProvider = AiProvider.GROQ,
+    val groqApiKey: String = "",
+    val geminiApiKey: String = ""
+) {
+    val activeApiKey: String
+        get() = when (aiProvider) {
+            AiProvider.GROQ -> groqApiKey.trim()
+            AiProvider.GEMINI -> geminiApiKey.trim()
+        }
+}
 
 enum class JobKind {
     IMPORT,
