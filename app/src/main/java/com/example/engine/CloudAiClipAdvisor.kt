@@ -2,9 +2,12 @@ package com.example.engine
 
 import com.example.data.ClipEntity
 import com.example.data.VideoEntity
+import com.example.model.AiConnectionStatus
 import com.example.model.AiLabAnalysisResult
 import com.example.model.AiProvider
 import com.example.model.CaptionSegment
+import com.example.model.ProviderTelemetry
+import com.example.model.StudioSettings
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -22,11 +25,12 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import java.net.HttpURLConnection
 import java.net.URL
+import kotlin.math.ceil
 
 /**
- * Lightweight cloud AI evaluator driven by end-user API keys (Groq or Google Gemini).
- * Uses the clip's existing captions (created by the user), title, duration, and local signal
- * indicators to recommend the best viral title, best hashtags (#), and a virality score.
+ * Cloud AI client for Groq and Google Gemini using end-user API keys.
+ * Captures real token usage from response bodies (`usage` / `usageMetadata`) and
+ * real rate-limit headers (`x-ratelimit-*` on Groq) without fabricating unavailable quota numbers.
  */
 object CloudAiClipAdvisor {
 
@@ -35,11 +39,51 @@ object CloudAiClipAdvisor {
         isLenient = true
     }
 
+    data class HttpResponseData(
+        val code: Int,
+        val body: String,
+        val headers: Map<String, String>,
+        val latencyMs: Long
+    )
+
     private class CloudHttpException(
         val httpCode: Int,
         val rawBody: String,
+        val headers: Map<String, String>,
+        val latencyMs: Long,
         message: String
     ) : IllegalStateException(message)
+
+    data class TokenUsageMetrics(
+        val promptTokens: Int?,
+        val completionTokens: Int?,
+        val totalTokens: Int?
+    )
+
+    data class ConnectionTestOutcome(
+        val telemetry: ProviderTelemetry,
+        val tokensUsed: Int,
+        val requestsCount: Int,
+        val message: String
+    )
+
+    data class AiAnalysisOutcome(
+        val result: AiLabAnalysisResult,
+        val telemetry: ProviderTelemetry,
+        val tokensUsed: Int
+    )
+
+    class AiAnalysisException(
+        val telemetry: ProviderTelemetry,
+        message: String,
+        cause: Throwable? = null
+    ) : IllegalStateException(message, cause)
+
+    data class SmartSelectionDecision(
+        val primary: AiProvider?,
+        val fallback: AiProvider?,
+        val reason: String
+    )
 
     private val PREFERRED_GROQ_MODELS = listOf(
         "llama-3.3-70b-versatile",
@@ -59,6 +103,273 @@ object CloudAiClipAdvisor {
         "gemini-2.5-flash"
     )
 
+    fun chooseSmartProvider(
+        settings: StudioSettings,
+        telemetryMap: Map<AiProvider, ProviderTelemetry>
+    ): SmartSelectionDecision {
+        val groqHasKey = settings.groqApiKey.isNotBlank()
+        val geminiHasKey = settings.geminiApiKey.isNotBlank()
+
+        if (!groqHasKey && !geminiHasKey) {
+            return SmartSelectionDecision(
+                primary = null,
+                fallback = null,
+                reason = "Nenhuma chave API configurada."
+            )
+        }
+
+        if (!settings.smartAiMode) {
+            val chosen = settings.aiProvider
+            val other = if (chosen == AiProvider.GROQ) AiProvider.GEMINI else AiProvider.GROQ
+            return if (settings.keyFor(chosen).isNotBlank()) {
+                SmartSelectionDecision(
+                    primary = chosen,
+                    fallback = null,
+                    reason = "Modo manual: usando ${chosen.label}."
+                )
+            } else {
+                SmartSelectionDecision(
+                    primary = other,
+                    fallback = null,
+                    reason = "Chave de ${chosen.label} ausente; usando ${other.label}."
+                )
+            }
+        }
+
+        val groqTel = telemetryMap[AiProvider.GROQ]
+        val geminiTel = telemetryMap[AiProvider.GEMINI]
+
+        fun healthScore(provider: AiProvider, hasKey: Boolean, tel: ProviderTelemetry?): Int {
+            if (!hasKey) return -1000
+            var score = when (tel?.status) {
+                AiConnectionStatus.CONNECTED -> 100
+                AiConnectionStatus.UNTESTED, null -> 60
+                AiConnectionStatus.RATE_LIMITED -> -50
+                AiConnectionStatus.ERROR -> -200
+                AiConnectionStatus.UNCONFIGURED -> -1000
+            }
+            if (provider == AiProvider.GROQ && tel?.remainingRequests == 0) {
+                score -= 120
+            }
+            if (provider == AiProvider.GROQ && tel?.status == AiConnectionStatus.CONNECTED &&
+                (tel.remainingRequests == null || tel.remainingRequests > 0)
+            ) {
+                // Slight tie-breaker for Groq when both are healthy because Groq exposes real quota headers & low latency
+                score += 10
+            }
+            return score
+        }
+
+        val groqScore = healthScore(AiProvider.GROQ, groqHasKey, groqTel)
+        val geminiScore = healthScore(AiProvider.GEMINI, geminiHasKey, geminiTel)
+
+        val primary = if (groqScore >= geminiScore) AiProvider.GROQ else AiProvider.GEMINI
+        val secondary = if (primary == AiProvider.GROQ) AiProvider.GEMINI else AiProvider.GROQ
+        val fallback = secondary.takeIf { settings.keyFor(it).isNotBlank() && healthScore(it, true, telemetryMap[it]) > -150 }
+
+        val reason = when {
+            primary == AiProvider.GROQ && groqTel?.status == AiConnectionStatus.CONNECTED && groqTel.remainingRequests != null ->
+                "Modo Inteligente: Groq (${groqTel.remainingRequests} req restantes)"
+            primary == AiProvider.GEMINI && groqHasKey && (groqTel?.status == AiConnectionStatus.RATE_LIMITED || groqTel?.remainingRequests == 0) ->
+                "Modo Inteligente: alternou para Gemini (Groq no limite)"
+            primary == AiProvider.GEMINI && groqHasKey && groqTel?.status == AiConnectionStatus.ERROR ->
+                "Modo Inteligente: alternou para Gemini (erro na Groq)"
+            primary == AiProvider.GEMINI ->
+                "Modo Inteligente: Google Gemini selecionado"
+            else ->
+                "Modo Inteligente: Groq selecionada"
+        }
+
+        return SmartSelectionDecision(primary = primary, fallback = fallback, reason = reason)
+    }
+
+    suspend fun testConnection(
+        provider: AiProvider,
+        apiKey: String
+    ): ConnectionTestOutcome = withContext(Dispatchers.IO) {
+        val cleanKey = apiKey.trim()
+        if (cleanKey.isBlank()) {
+            val tel = ProviderTelemetry(
+                providerId = provider.id,
+                status = AiConnectionStatus.UNCONFIGURED
+            )
+            return@withContext ConnectionTestOutcome(
+                telemetry = tel,
+                tokensUsed = 0,
+                requestsCount = 0,
+                message = "Cole uma chave válida da ${provider.label} primeiro."
+            )
+        }
+
+        return@withContext when (provider) {
+            AiProvider.GROQ -> testGroqConnection(cleanKey)
+            AiProvider.GEMINI -> testGeminiConnection(cleanKey)
+        }
+    }
+
+    private fun testGroqConnection(apiKey: String): ConnectionTestOutcome {
+        val nowMs = System.currentTimeMillis()
+        val modelsRes = try {
+            getJson(
+                urlStr = "https://api.groq.com/openai/v1/models",
+                headers = mapOf("Authorization" to "Bearer $apiKey"),
+                providerName = "Groq"
+            )
+        } catch (e: CloudHttpException) {
+            val status = if (e.httpCode == 429) AiConnectionStatus.RATE_LIMITED else AiConnectionStatus.ERROR
+            val tel = buildGroqTelemetryFromHeaders(
+                headers = e.headers,
+                status = status,
+                nowMs = nowMs,
+                latencyMs = e.latencyMs,
+                activeModel = null,
+                availableModelsCount = 0,
+                lastError = e.message,
+                httpCode = e.httpCode
+            )
+            return ConnectionTestOutcome(tel, 0, 0, e.message ?: "Falha na conexão Groq.")
+        } catch (t: Throwable) {
+            val msg = friendlyNetworkError("Groq", t)
+            val tel = ProviderTelemetry(
+                providerId = AiProvider.GROQ.id,
+                status = AiConnectionStatus.ERROR,
+                lastCheckedAtMs = nowMs,
+                lastError = msg
+            )
+            return ConnectionTestOutcome(tel, 0, 0, msg)
+        }
+
+        val chatModels = pickPreferredGroqChatModelsFromJson(modelsRes.body).ifEmpty { PREFERRED_GROQ_MODELS }
+        var pingRes: HttpResponseData? = null
+        var activeModel = chatModels.firstOrNull()
+        var lastErr: CloudHttpException? = null
+
+        for (modelId in chatModels) {
+            val body = buildJsonObject {
+                put("model", modelId)
+                put("max_tokens", 1)
+                put("temperature", 0.0)
+                put("messages", buildJsonArray {
+                    add(buildJsonObject {
+                        put("role", "user")
+                        put("content", "ok")
+                    })
+                })
+            }.toString()
+            try {
+                pingRes = postJson(
+                    urlStr = "https://api.groq.com/openai/v1/chat/completions",
+                    headers = mapOf("Authorization" to "Bearer $apiKey"),
+                    bodyJson = body,
+                    providerName = "Groq"
+                )
+                activeModel = modelId
+                break
+            } catch (e: CloudHttpException) {
+                lastErr = e
+                if (isModelUnavailableError(e)) continue
+                val status = if (e.httpCode == 429) AiConnectionStatus.RATE_LIMITED else AiConnectionStatus.ERROR
+                val tel = buildGroqTelemetryFromHeaders(
+                    headers = e.headers,
+                    status = status,
+                    nowMs = nowMs,
+                    latencyMs = e.latencyMs,
+                    activeModel = modelId,
+                    availableModelsCount = chatModels.size,
+                    lastError = e.message,
+                    httpCode = e.httpCode
+                )
+                return ConnectionTestOutcome(tel, 0, 0, e.message ?: "Erro ao testar modelo Groq.")
+            }
+        }
+
+        val finalPing = pingRes
+        if (finalPing == null) {
+            val tel = ProviderTelemetry(
+                providerId = AiProvider.GROQ.id,
+                status = AiConnectionStatus.ERROR,
+                lastCheckedAtMs = nowMs,
+                latencyMs = modelsRes.latencyMs,
+                availableModelsCount = chatModels.size,
+                lastHttpCode = lastErr?.httpCode,
+                lastError = lastErr?.message ?: "Nenhum modelo de texto disponível nesta chave."
+            )
+            return ConnectionTestOutcome(tel, 0, 0, tel.lastError ?: "Erro na Groq.")
+        }
+
+        val usage = parseGroqTokenUsage(finalPing.body)
+        val tokensUsed = usage.totalTokens ?: 0
+        val tel = buildGroqTelemetryFromHeaders(
+            headers = finalPing.headers,
+            status = AiConnectionStatus.CONNECTED,
+            nowMs = nowMs,
+            latencyMs = finalPing.latencyMs,
+            activeModel = activeModel,
+            availableModelsCount = chatModels.size,
+            lastError = null,
+            httpCode = finalPing.code
+        )
+        return ConnectionTestOutcome(
+            telemetry = tel,
+            tokensUsed = tokensUsed,
+            requestsCount = 1,
+            message = "Groq conectada ($activeModel • ${finalPing.latencyMs}ms)!"
+        )
+    }
+
+    private fun testGeminiConnection(apiKey: String): ConnectionTestOutcome {
+        val nowMs = System.currentTimeMillis()
+        val res = try {
+            getJson(
+                urlStr = "https://generativelanguage.googleapis.com/v1beta/models",
+                headers = mapOf("x-goog-api-key" to apiKey),
+                providerName = "Gemini"
+            )
+        } catch (e: CloudHttpException) {
+            val status = if (e.httpCode == 429) AiConnectionStatus.RATE_LIMITED else AiConnectionStatus.ERROR
+            val tel = ProviderTelemetry(
+                providerId = AiProvider.GEMINI.id,
+                status = status,
+                lastCheckedAtMs = nowMs,
+                latencyMs = e.latencyMs,
+                lastHttpCode = e.httpCode,
+                lastError = e.message,
+                quotaHeadersAvailable = false
+            )
+            return ConnectionTestOutcome(tel, 0, 0, e.message ?: "Falha na conexão Gemini.")
+        } catch (t: Throwable) {
+            val msg = friendlyNetworkError("Gemini", t)
+            val tel = ProviderTelemetry(
+                providerId = AiProvider.GEMINI.id,
+                status = AiConnectionStatus.ERROR,
+                lastCheckedAtMs = nowMs,
+                lastError = msg,
+                quotaHeadersAvailable = false
+            )
+            return ConnectionTestOutcome(tel, 0, 0, msg)
+        }
+
+        val models = pickGeminiModelsFromJson(res.body).ifEmpty { FALLBACK_GEMINI_MODELS }
+        val activeModel = models.firstOrNull()
+        val tel = ProviderTelemetry(
+            providerId = AiProvider.GEMINI.id,
+            status = AiConnectionStatus.CONNECTED,
+            lastCheckedAtMs = nowMs,
+            latencyMs = res.latencyMs,
+            activeModel = activeModel,
+            availableModelsCount = models.size,
+            lastHttpCode = res.code,
+            lastError = null,
+            quotaHeadersAvailable = false
+        )
+        return ConnectionTestOutcome(
+            telemetry = tel,
+            tokensUsed = 0,
+            requestsCount = 0,
+            message = "Gemini conectado (${models.size} modelos • ${res.latencyMs}ms)!"
+        )
+    }
+
     suspend fun analyzeClipWithCloudAi(
         provider: AiProvider,
         apiKey: String,
@@ -66,10 +377,10 @@ object CloudAiClipAdvisor {
         clip: ClipEntity,
         clipCaptions: List<CaptionSegment>,
         onProgress: (String) -> Unit = {}
-    ): AiLabAnalysisResult = withContext(Dispatchers.IO) {
+    ): AiAnalysisOutcome = withContext(Dispatchers.IO) {
         val cleanKey = apiKey.trim()
         require(cleanKey.isNotEmpty()) {
-            "Cole sua chave da API (${provider.label}) antes de testar."
+            "Cole sua chave da API (${provider.label}) na aba Configurações."
         }
 
         val activeCaptions = clipCaptions.filter { it.text.isNotBlank() }
@@ -81,21 +392,64 @@ object CloudAiClipAdvisor {
             captions = activeCaptions
         )
 
-        return@withContext when (provider) {
-            AiProvider.GROQ -> runGroqTextPipeline(
-                apiKey = cleanKey,
-                clip = clip,
-                prompt = prompt,
-                usedCaptionsCount = activeCaptions.size,
-                onProgress = onProgress
+        return@withContext try {
+            when (provider) {
+                AiProvider.GROQ -> runGroqTextPipeline(
+                    apiKey = cleanKey,
+                    clip = clip,
+                    prompt = prompt,
+                    usedCaptionsCount = activeCaptions.size,
+                    onProgress = onProgress
+                )
+                AiProvider.GEMINI -> runGeminiTextPipeline(
+                    apiKey = cleanKey,
+                    clip = clip,
+                    prompt = prompt,
+                    usedCaptionsCount = activeCaptions.size,
+                    onProgress = onProgress
+                )
+            }
+        } catch (e: CloudHttpException) {
+            val status = if (e.httpCode == 429) AiConnectionStatus.RATE_LIMITED else AiConnectionStatus.ERROR
+            val nowMs = System.currentTimeMillis()
+            val tel = when (provider) {
+                AiProvider.GROQ -> buildGroqTelemetryFromHeaders(
+                    headers = e.headers,
+                    status = status,
+                    nowMs = nowMs,
+                    latencyMs = e.latencyMs,
+                    activeModel = null,
+                    availableModelsCount = 0,
+                    lastError = e.message,
+                    httpCode = e.httpCode
+                )
+                AiProvider.GEMINI -> ProviderTelemetry(
+                    providerId = AiProvider.GEMINI.id,
+                    status = status,
+                    lastCheckedAtMs = nowMs,
+                    latencyMs = e.latencyMs,
+                    lastHttpCode = e.httpCode,
+                    lastError = e.message,
+                    quotaHeadersAvailable = false
+                )
+            }
+            throw AiAnalysisException(tel, e.message ?: "Erro na API ${provider.label}.", e)
+        } catch (t: Throwable) {
+            if (t is AiAnalysisException) throw t
+            if (t is kotlinx.coroutines.CancellationException) throw t
+            val msg = if (t is java.io.IOException) {
+                friendlyNetworkError(provider.label, t)
+            } else {
+                t.message ?: "Falha na API ${provider.label}."
+            }
+            val tel = ProviderTelemetry(
+                providerId = provider.id,
+                status = AiConnectionStatus.ERROR,
+                lastCheckedAtMs = System.currentTimeMillis(),
+                lastError = msg,
+                quotaHeadersAvailable = false
             )
-            AiProvider.GEMINI -> runGeminiTextPipeline(
-                apiKey = cleanKey,
-                clip = clip,
-                prompt = prompt,
-                usedCaptionsCount = activeCaptions.size,
-                onProgress = onProgress
-            )
+            throw AiAnalysisException(tel, msg, t)
         }
     }
 
@@ -105,18 +459,18 @@ object CloudAiClipAdvisor {
         prompt: String,
         usedCaptionsCount: Int,
         onProgress: (String) -> Unit
-    ): AiLabAnalysisResult {
+    ): AiAnalysisOutcome {
         onProgress("Consultando modelos disponíveis na Groq...")
         val chatModels = resolveGroqChatModels(apiKey)
 
-        var rawChatResponse: String? = null
+        var rawHttp: HttpResponseData? = null
         var usedChatModel = chatModels.first()
         var lastChatErr: Throwable? = null
 
         for (modelId in chatModels) {
             onProgress("Gerando nota, título e # ($modelId)...")
             try {
-                rawChatResponse = callGroqChatWithJsonFallback(
+                rawHttp = callGroqChatWithJsonFallback(
                     apiKey = apiKey,
                     modelId = modelId,
                     prompt = prompt
@@ -130,14 +484,34 @@ object CloudAiClipAdvisor {
             }
         }
 
-        val finalRaw = rawChatResponse
+        val finalHttp = rawHttp
             ?: throw (lastChatErr ?: IllegalStateException("Nenhum modelo de texto disponível na sua conta Groq."))
-        val contentJson = extractOpenAiChoiceContent(finalRaw)
-        return parseEditorialReviewJson(
+        val contentJson = extractOpenAiChoiceContent(finalHttp.body)
+        val tokenUsage = parseGroqTokenUsage(finalHttp.body)
+        val parsed = parseEditorialReviewJson(
             rawJson = contentJson,
             clip = clip,
             providerLabel = "Groq • $usedChatModel",
-            usedCaptionsCount = usedCaptionsCount
+            usedCaptionsCount = usedCaptionsCount,
+            tokensUsed = tokenUsage.totalTokens,
+            promptTokens = tokenUsage.promptTokens,
+            completionTokens = tokenUsage.completionTokens,
+            latencyMs = finalHttp.latencyMs
+        )
+        val telemetry = buildGroqTelemetryFromHeaders(
+            headers = finalHttp.headers,
+            status = AiConnectionStatus.CONNECTED,
+            nowMs = System.currentTimeMillis(),
+            latencyMs = finalHttp.latencyMs,
+            activeModel = usedChatModel,
+            availableModelsCount = chatModels.size,
+            lastError = null,
+            httpCode = finalHttp.code
+        )
+        return AiAnalysisOutcome(
+            result = parsed,
+            telemetry = telemetry,
+            tokensUsed = tokenUsage.totalTokens ?: 0
         )
     }
 
@@ -147,7 +521,7 @@ object CloudAiClipAdvisor {
         prompt: String,
         usedCaptionsCount: Int,
         onProgress: (String) -> Unit
-    ): AiLabAnalysisResult {
+    ): AiAnalysisOutcome {
         onProgress("Consultando modelos disponíveis no Gemini...")
         val geminiModels = resolveGeminiModels(apiKey)
 
@@ -178,14 +552,14 @@ object CloudAiClipAdvisor {
             })
         }.toString()
 
-        var rawResponse: String? = null
+        var rawHttp: HttpResponseData? = null
         var usedModel = geminiModels.first()
         var lastErr: Throwable? = null
 
         for (modelId in geminiModels) {
             onProgress("Gerando nota, título e # ($modelId)...")
             try {
-                rawResponse = try {
+                rawHttp = try {
                     postJson(
                         urlStr = "https://generativelanguage.googleapis.com/v1beta/models/$modelId:generateContent",
                         headers = mapOf("x-goog-api-key" to apiKey),
@@ -214,14 +588,35 @@ object CloudAiClipAdvisor {
             }
         }
 
-        val finalRaw = rawResponse
+        val finalHttp = rawHttp
             ?: throw (lastErr ?: IllegalStateException("Nenhum modelo Gemini disponível para esta chave."))
-        val contentJson = extractGeminiCandidateText(finalRaw)
-        return parseEditorialReviewJson(
+        val contentJson = extractGeminiCandidateText(finalHttp.body)
+        val tokenUsage = parseGeminiTokenUsage(finalHttp.body)
+        val parsed = parseEditorialReviewJson(
             rawJson = contentJson,
             clip = clip,
             providerLabel = "Gemini • $usedModel",
-            usedCaptionsCount = usedCaptionsCount
+            usedCaptionsCount = usedCaptionsCount,
+            tokensUsed = tokenUsage.totalTokens,
+            promptTokens = tokenUsage.promptTokens,
+            completionTokens = tokenUsage.completionTokens,
+            latencyMs = finalHttp.latencyMs
+        )
+        val telemetry = ProviderTelemetry(
+            providerId = AiProvider.GEMINI.id,
+            status = AiConnectionStatus.CONNECTED,
+            lastCheckedAtMs = System.currentTimeMillis(),
+            latencyMs = finalHttp.latencyMs,
+            activeModel = usedModel,
+            availableModelsCount = geminiModels.size,
+            lastHttpCode = finalHttp.code,
+            lastError = null,
+            quotaHeadersAvailable = false
+        )
+        return AiAnalysisOutcome(
+            result = parsed,
+            telemetry = telemetry,
+            tokensUsed = tokenUsage.totalTokens ?: 0
         )
     }
 
@@ -229,7 +624,7 @@ object CloudAiClipAdvisor {
         apiKey: String,
         modelId: String,
         prompt: String
-    ): String {
+    ): HttpResponseData {
         fun buildBody(useJsonMode: Boolean): String = buildJsonObject {
             put("model", modelId)
             put("temperature", 0.45)
@@ -274,7 +669,7 @@ object CloudAiClipAdvisor {
     }
 
     private fun resolveGroqChatModels(apiKey: String): List<String> {
-        val raw = runCatching {
+        val res = runCatching {
             getJson(
                 urlStr = "https://api.groq.com/openai/v1/models",
                 headers = mapOf("Authorization" to "Bearer $apiKey"),
@@ -284,7 +679,7 @@ object CloudAiClipAdvisor {
             if (err is CloudHttpException && (err.httpCode == 401 || err.httpCode == 403)) throw err
             return PREFERRED_GROQ_MODELS
         }
-        return pickPreferredGroqChatModelsFromJson(raw).ifEmpty { PREFERRED_GROQ_MODELS }
+        return pickPreferredGroqChatModelsFromJson(res.body).ifEmpty { PREFERRED_GROQ_MODELS }
     }
 
     internal fun pickPreferredGroqChatModelsFromJson(rawModelsJson: String): List<String> {
@@ -319,7 +714,7 @@ object CloudAiClipAdvisor {
     }
 
     private fun resolveGeminiModels(apiKey: String): List<String> {
-        val raw = runCatching {
+        val res = runCatching {
             getJson(
                 urlStr = "https://generativelanguage.googleapis.com/v1beta/models",
                 headers = mapOf("x-goog-api-key" to apiKey),
@@ -329,8 +724,12 @@ object CloudAiClipAdvisor {
             if (err is CloudHttpException && (err.httpCode == 401 || err.httpCode == 403)) throw err
             return FALLBACK_GEMINI_MODELS
         }
+        return pickGeminiModelsFromJson(res.body).ifEmpty { FALLBACK_GEMINI_MODELS }
+    }
+
+    internal fun pickGeminiModelsFromJson(rawModelsJson: String): List<String> {
         val ids = runCatching {
-            val root = json.parseToJsonElement(raw).jsonObject
+            val root = json.parseToJsonElement(rawModelsJson).jsonObject
             root["models"]?.jsonArray?.mapNotNull { elem ->
                 val obj = elem.jsonObject
                 val methods = obj["supportedGenerationMethods"]?.jsonArray
@@ -350,7 +749,7 @@ object CloudAiClipAdvisor {
                 !lower.contains("live")
         }.distinct()
 
-        if (filtered.isEmpty()) return FALLBACK_GEMINI_MODELS
+        if (filtered.isEmpty()) return emptyList()
 
         val ordered = mutableListOf<String>()
         FALLBACK_GEMINI_MODELS.forEach { pref ->
@@ -366,6 +765,81 @@ object CloudAiClipAdvisor {
             if (pref !in ordered) ordered.add(pref)
         }
         return ordered
+    }
+
+    internal fun buildGroqTelemetryFromHeaders(
+        headers: Map<String, String>,
+        status: AiConnectionStatus,
+        nowMs: Long,
+        latencyMs: Long?,
+        activeModel: String?,
+        availableModelsCount: Int,
+        lastError: String?,
+        httpCode: Int?
+    ): ProviderTelemetry {
+        val limitReq = headers["x-ratelimit-limit-requests"]?.toIntOrNull()
+        val remReq = headers["x-ratelimit-remaining-requests"]?.toIntOrNull()
+        val resetReq = headers["x-ratelimit-reset-requests"]?.takeIf { it.isNotBlank() }
+        val limitTok = headers["x-ratelimit-limit-tokens"]?.toIntOrNull()
+        val remTok = headers["x-ratelimit-remaining-tokens"]?.toIntOrNull()
+        val resetTok = headers["x-ratelimit-reset-tokens"]?.takeIf { it.isNotBlank() }
+        val hasHeaders = limitReq != null || remReq != null || limitTok != null || remTok != null
+        return ProviderTelemetry(
+            providerId = AiProvider.GROQ.id,
+            status = status,
+            lastCheckedAtMs = nowMs,
+            latencyMs = latencyMs,
+            activeModel = activeModel,
+            availableModelsCount = availableModelsCount,
+            lastError = lastError,
+            lastHttpCode = httpCode,
+            limitRequests = limitReq,
+            remainingRequests = remReq,
+            resetRequestsRaw = resetReq,
+            limitTokens = limitTok,
+            remainingTokens = remTok,
+            resetTokensRaw = resetTok,
+            quotaHeadersAvailable = hasHeaders
+        )
+    }
+
+    internal fun parseGroqTokenUsage(rawResponse: String): TokenUsageMetrics {
+        return runCatching {
+            val usage = json.parseToJsonElement(rawResponse).jsonObject["usage"]?.jsonObject
+                ?: return TokenUsageMetrics(null, null, null)
+            TokenUsageMetrics(
+                promptTokens = usage["prompt_tokens"]?.jsonPrimitive?.intOrNull,
+                completionTokens = usage["completion_tokens"]?.jsonPrimitive?.intOrNull,
+                totalTokens = usage["total_tokens"]?.jsonPrimitive?.intOrNull
+            )
+        }.getOrDefault(TokenUsageMetrics(null, null, null))
+    }
+
+    internal fun parseGeminiTokenUsage(rawResponse: String): TokenUsageMetrics {
+        return runCatching {
+            val usage = json.parseToJsonElement(rawResponse).jsonObject["usageMetadata"]?.jsonObject
+                ?: return TokenUsageMetrics(null, null, null)
+            TokenUsageMetrics(
+                promptTokens = usage["promptTokenCount"]?.jsonPrimitive?.intOrNull,
+                completionTokens = usage["candidatesTokenCount"]?.jsonPrimitive?.intOrNull,
+                totalTokens = usage["totalTokenCount"]?.jsonPrimitive?.intOrNull
+            )
+        }.getOrDefault(TokenUsageMetrics(null, null, null))
+    }
+
+    fun formatRateLimitResetPt(raw: String?): String? {
+        if (raw.isNullOrBlank()) return null
+        val cleaned = raw.trim()
+        val hMatch = Regex("""(\d+)h""").find(cleaned)?.groupValues?.get(1)?.toIntOrNull()
+        val mMatch = Regex("""(\d+)m(?!s)""").find(cleaned)?.groupValues?.get(1)?.toIntOrNull()
+        val sMatch = Regex("""(\d+(?:\.\d+)?)s""").find(cleaned)?.groupValues?.get(1)?.toFloatOrNull()
+        val parts = mutableListOf<String>()
+        if (hMatch != null && hMatch > 0) parts.add("${hMatch}h")
+        if (mMatch != null && mMatch > 0) parts.add("${mMatch}m")
+        if (sMatch != null && sMatch > 0f && parts.size < 2) {
+            parts.add("${ceil(sMatch.toDouble()).toInt()}s")
+        }
+        return if (parts.isNotEmpty()) parts.joinToString(" ") else cleaned
     }
 
     private fun isModelUnavailableError(e: CloudHttpException): Boolean {
@@ -429,7 +903,11 @@ object CloudAiClipAdvisor {
         rawJson: String,
         clip: ClipEntity,
         providerLabel: String,
-        usedCaptionsCount: Int
+        usedCaptionsCount: Int,
+        tokensUsed: Int? = null,
+        promptTokens: Int? = null,
+        completionTokens: Int? = null,
+        latencyMs: Long = 0L
     ): AiLabAnalysisResult {
         val cleaned = stripMarkdownCodeFences(rawJson)
         val obj = runCatching { json.parseToJsonElement(cleaned).jsonObject }
@@ -479,7 +957,11 @@ object CloudAiClipAdvisor {
             suggestedTitles = allSuggestions,
             suggestedPostCaption = postCaption,
             hashtags = hashtags,
-            usedCaptionsCount = usedCaptionsCount
+            usedCaptionsCount = usedCaptionsCount,
+            tokensUsed = tokensUsed,
+            promptTokens = promptTokens,
+            completionTokens = completionTokens,
+            latencyMs = latencyMs
         )
     }
 
@@ -525,7 +1007,8 @@ object CloudAiClipAdvisor {
         urlStr: String,
         headers: Map<String, String>,
         providerName: String
-    ): String {
+    ): HttpResponseData {
+        val t0 = System.currentTimeMillis()
         val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
             connectTimeout = 10_000
@@ -533,7 +1016,7 @@ object CloudAiClipAdvisor {
             headers.forEach { (k, v) -> setRequestProperty(k, v) }
         }
         try {
-            return readHttpResponse(conn, providerName)
+            return readHttpResponse(conn, providerName, t0)
         } finally {
             conn.disconnect()
         }
@@ -544,7 +1027,8 @@ object CloudAiClipAdvisor {
         headers: Map<String, String>,
         bodyJson: String,
         providerName: String
-    ): String {
+    ): HttpResponseData {
+        val t0 = System.currentTimeMillis()
         val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             doOutput = true
@@ -555,24 +1039,49 @@ object CloudAiClipAdvisor {
         }
         try {
             conn.outputStream.use { it.write(bodyJson.toByteArray(Charsets.UTF_8)) }
-            return readHttpResponse(conn, providerName)
+            return readHttpResponse(conn, providerName, t0)
         } finally {
             conn.disconnect()
         }
     }
 
-    private fun readHttpResponse(conn: HttpURLConnection, providerName: String): String {
+    private fun readHttpResponse(
+        conn: HttpURLConnection,
+        providerName: String,
+        startMs: Long
+    ): HttpResponseData {
         val code = conn.responseCode
+        val latency = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
         val stream = if (code in 200..299) conn.inputStream else conn.errorStream
         val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
-        if (code in 200..299) return text
+        val lowerHeaders = buildMap {
+            conn.headerFields.forEach { (key, values) ->
+                if (!key.isNullOrBlank() && !values.isNullOrEmpty()) {
+                    put(key.lowercase(), values.last())
+                }
+            }
+        }
+        if (code in 200..299) {
+            return HttpResponseData(code = code, body = text, headers = lowerHeaders, latencyMs = latency)
+        }
 
         val friendly = when (code) {
-            401, 403 -> "Chave da API $providerName inválida ou sem permissão (HTTP $code). Confira sua chave."
-            429 -> "Limite gratuito da API $providerName atingido no momento (HTTP 429). Aguarde alguns segundos."
+            401, 403 -> "Chave da API $providerName inválida ou sem permissão (HTTP $code)."
+            429 -> "Limite gratuito da API $providerName atingido (HTTP 429). Aguarde a renovação."
             else -> "Erro da API $providerName (HTTP $code): ${extractErrorMessage(text)}"
         }
-        throw CloudHttpException(httpCode = code, rawBody = text, message = friendly)
+        throw CloudHttpException(
+            httpCode = code,
+            rawBody = text,
+            headers = lowerHeaders,
+            latencyMs = latency,
+            message = friendly
+        )
+    }
+
+    private fun friendlyNetworkError(providerName: String, t: Throwable): String {
+        val msg = t.message?.takeIf { it.isNotBlank() } ?: t::class.java.simpleName
+        return "Sem resposta da API $providerName ($msg). Verifique a internet."
     }
 
     private fun extractErrorMessage(raw: String): String {

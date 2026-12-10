@@ -4,6 +4,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -21,13 +22,10 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
-import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentCut
-import androidx.compose.material.icons.filled.DeleteOutline
-import androidx.compose.material.icons.filled.Key
-import androidx.compose.material.icons.filled.Visibility
-import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -35,9 +33,7 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExposedDropdownMenuBox
 import androidx.compose.material3.ExposedDropdownMenuDefaults
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.MenuAnchorType
@@ -57,10 +53,9 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.model.AiConnectionStatus
 import com.example.model.AiProvider
 import com.example.model.CaptionSegment
 import com.example.ui.VnixUiState
@@ -86,14 +81,13 @@ fun AiLabScreen(
     uiState: VnixUiState,
     onSelectVideo: (String) -> Unit,
     onSelectClip: (String) -> Unit,
-    onSaveAiConfig: (provider: AiProvider, groqKey: String, geminiKey: String) -> Unit,
-    onClearAiKey: (AiProvider) -> Unit,
     onAnalyzeClipWithAi: (clipId: String) -> Unit,
     onApplyTitleToClip: (clipId: String, title: String) -> Unit,
     onOpenClipInEditor: (clipId: String) -> Unit,
     onCopyHashtagsFeedback: (String) -> Unit,
     onGoToAnalysis: () -> Unit,
-    onGoToImport: () -> Unit
+    onGoToImport: () -> Unit,
+    onOpenSettings: () -> Unit
 ) {
     val clipboard = LocalClipboardManager.current
     val activeVideo = uiState.activeVideo
@@ -112,28 +106,11 @@ fun AiLabScreen(
             .filter { it.text.isNotBlank() }
     }
 
-    var selectedProvider by remember(uiState.settings.aiProvider) {
-        mutableStateOf(uiState.settings.aiProvider)
-    }
-    var groqKeyDraft by remember(uiState.settings.groqApiKey) {
-        mutableStateOf(uiState.settings.groqApiKey)
-    }
-    var geminiKeyDraft by remember(uiState.settings.geminiApiKey) {
-        mutableStateOf(uiState.settings.geminiApiKey)
-    }
-    var showKey by remember { mutableStateOf(false) }
     var videoMenuExpanded by remember { mutableStateOf(false) }
     var clipMenuExpanded by remember { mutableStateOf(false) }
 
-    val currentKeyDraft = when (selectedProvider) {
-        AiProvider.GROQ -> groqKeyDraft
-        AiProvider.GEMINI -> geminiKeyDraft
-    }
-    val savedKeyForProvider = when (selectedProvider) {
-        AiProvider.GROQ -> uiState.settings.groqApiKey
-        AiProvider.GEMINI -> uiState.settings.geminiApiKey
-    }
-    val hasSavedKey = savedKeyForProvider.isNotBlank()
+    val decision = uiState.smartDecision
+    val hasAnyKey = decision.primary != null
     val aiState = uiState.aiLabState
     val aiResult = aiState.result
 
@@ -142,7 +119,7 @@ fun AiLabScreen(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // Card 1: API Key Configuration
+        // Card 1: Active AI Routing Status & Link to Config Tab
         item {
             Card(
                 shape = RoundedCornerShape(16.dp),
@@ -152,7 +129,7 @@ fun AiLabScreen(
             ) {
                 Column(
                     modifier = Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -165,19 +142,19 @@ fun AiLabScreen(
                             modifier = Modifier.weight(1f)
                         ) {
                             Icon(
-                                imageVector = Icons.Filled.Key,
+                                imageVector = Icons.Filled.Bolt,
                                 contentDescription = null,
                                 tint = VnixCyan,
                                 modifier = Modifier.size(20.dp)
                             )
                             Text(
-                                text = "Chave da API (Modo IA)",
+                                text = "Modo IA Editorial",
                                 style = MaterialTheme.typography.titleLarge
                             )
                         }
                         MetricChip(
-                            label = if (hasSavedKey) "Chave Ativa" else "Sem Chave",
-                            accentColor = if (hasSavedKey) VnixEmerald else VnixAmber
+                            label = if (uiState.settings.smartAiMode) "Modo Inteligente" else "Manual",
+                            accentColor = if (hasAnyKey) VnixCyan else VnixAmber
                         )
                     }
 
@@ -192,14 +169,20 @@ fun AiLabScreen(
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         AiProvider.entries.forEach { provider ->
-                            FilterChip(
-                                selected = selectedProvider == provider,
-                                onClick = {
-                                    selectedProvider = provider
-                                    onSaveAiConfig(provider, groqKeyDraft, geminiKeyDraft)
-                                },
-                                label = { Text(provider.label) },
-                                modifier = Modifier.testTag("ai_provider_chip_${provider.id}")
+                            val status = uiState.telemetryMap[provider]?.status ?: if (uiState.settings.keyFor(provider).isBlank()) {
+                                AiConnectionStatus.UNCONFIGURED
+                            } else {
+                                AiConnectionStatus.UNTESTED
+                            }
+                            val color = when (status) {
+                                AiConnectionStatus.CONNECTED -> VnixEmerald
+                                AiConnectionStatus.UNTESTED -> VnixCyan
+                                AiConnectionStatus.UNCONFIGURED -> VnixAmber
+                                AiConnectionStatus.RATE_LIMITED, AiConnectionStatus.ERROR -> VnixCoral
+                            }
+                            MetricChip(
+                                label = "${provider.label}: ${status.label}",
+                                accentColor = color
                             )
                         }
                     }
@@ -210,76 +193,37 @@ fun AiLabScreen(
                         border = BorderStroke(1.dp, VnixBorder),
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text(
-                            text = "Chave grátis em ${selectedProvider.hintUrl} • escolha automática do melhor modelo liberado na sua chave.",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = VnixCyan,
-                            modifier = Modifier.padding(10.dp)
-                        )
+                        Row(
+                            modifier = Modifier.padding(10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(8.dp)
+                                    .clip(CircleShape)
+                                    .background(if (hasAnyKey) VnixEmerald else VnixAmber)
+                            )
+                            Text(
+                                text = decision.reason,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (hasAnyKey) VnixCyan else VnixAmber
+                            )
+                        }
                     }
 
-                    OutlinedTextField(
-                        value = currentKeyDraft,
-                        onValueChange = { newVal ->
-                            when (selectedProvider) {
-                                AiProvider.GROQ -> groqKeyDraft = newVal
-                                AiProvider.GEMINI -> geminiKeyDraft = newVal
-                            }
-                        },
-                        label = { Text("Sua Chave (${selectedProvider.label})") },
-                        placeholder = {
-                            Text(if (selectedProvider == AiProvider.GROQ) "gsk_..." else "AIza...")
-                        },
-                        singleLine = true,
-                        visualTransformation = if (showKey) VisualTransformation.None else PasswordVisualTransformation(),
-                        trailingIcon = {
-                            IconButton(
-                                onClick = { showKey = !showKey },
-                                modifier = Modifier.testTag("ai_toggle_key_visibility")
-                            ) {
-                                Icon(
-                                    imageVector = if (showKey) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
-                                    contentDescription = if (showKey) "Ocultar chave" else "Mostrar chave"
-                                )
-                            }
-                        },
+                    OutlinedButton(
+                        onClick = onOpenSettings,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .testTag("ai_api_key_input")
-                    )
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            .testTag("ai_open_settings_button")
                     ) {
-                        Button(
-                            onClick = {
-                                onSaveAiConfig(selectedProvider, groqKeyDraft, geminiKeyDraft)
-                            },
-                            enabled = currentKeyDraft.isNotBlank(),
-                            modifier = Modifier
-                                .weight(1f)
-                                .testTag("ai_save_key_button")
-                        ) {
-                            Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("Salvar Chave")
-                        }
-                        OutlinedButton(
-                            onClick = {
-                                when (selectedProvider) {
-                                    AiProvider.GROQ -> groqKeyDraft = ""
-                                    AiProvider.GEMINI -> geminiKeyDraft = ""
-                                }
-                                onClearAiKey(selectedProvider)
-                            },
-                            enabled = currentKeyDraft.isNotBlank() || hasSavedKey,
-                            modifier = Modifier.testTag("ai_clear_key_button")
-                        ) {
-                            Icon(Icons.Filled.DeleteOutline, contentDescription = "Limpar chave", modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("Limpar")
-                        }
+                        Icon(Icons.Filled.Settings, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            if (hasAnyKey) "Gerenciar Chaves, Limites & Modo Inteligente"
+                            else "Configurar Chaves Gemini / Groq na Aba Config"
+                        )
                     }
                 }
             }
@@ -433,8 +377,11 @@ fun AiLabScreen(
                             Button(
                                 onClick = {
                                     val clip = selectedClip ?: return@Button
-                                    onSaveAiConfig(selectedProvider, groqKeyDraft, geminiKeyDraft)
-                                    onAnalyzeClipWithAi(clip.id)
+                                    if (!hasAnyKey) {
+                                        onOpenSettings()
+                                    } else {
+                                        onAnalyzeClipWithAi(clip.id)
+                                    }
                                 },
                                 enabled = selectedClip != null && !aiState.isLoading,
                                 modifier = Modifier
@@ -444,8 +391,11 @@ fun AiLabScreen(
                                 Icon(Icons.Filled.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(Modifier.width(8.dp))
                                 Text(
-                                    if (aiState.isLoading) "Analisando clipe..."
-                                    else "Gerar Melhor Título, # e Nota Viral"
+                                    when {
+                                        aiState.isLoading -> "Analisando clipe..."
+                                        !hasAnyKey -> "Configurar Chave API Primeiro"
+                                        else -> "Gerar Melhor Título, # e Nota Viral"
+                                    }
                                 )
                             }
 
@@ -541,6 +491,12 @@ fun AiLabScreen(
                             MetricChip(aiResult.clipTitle, accentColor = VnixPrimary)
                             if (aiResult.usedCaptionsCount > 0) {
                                 MetricChip("${aiResult.usedCaptionsCount} falas lidas", accentColor = VnixEmerald)
+                            }
+                            aiResult.tokensUsed?.let { tok ->
+                                MetricChip("$tok tokens reais", accentColor = VnixCyan)
+                            }
+                            if (aiResult.latencyMs > 0L) {
+                                MetricChip("${aiResult.latencyMs} ms", accentColor = VnixPrimary)
                             }
                         }
 

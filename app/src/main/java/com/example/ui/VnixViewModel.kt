@@ -25,6 +25,7 @@ import com.example.engine.PlaceholderCaptionAiGenerator
 import com.example.engine.SignalAnalyzer
 import com.example.media.MediaProbe
 import com.example.media.VideoExporter
+import com.example.model.AiConnectionStatus
 import com.example.model.AiLabAnalysisResult
 import com.example.model.AiProvider
 import com.example.model.AnalysisFocusMode
@@ -32,10 +33,12 @@ import com.example.model.AnalysisResultData
 import com.example.model.CaptionSegment
 import com.example.model.CaptionStyle
 import com.example.model.CaptionStyleHelper
+import com.example.model.DailyAiUsage
 import com.example.model.DeviceCapabilities
 import com.example.model.ExportPreset
 import com.example.model.JobKind
 import com.example.model.JobStatus
+import com.example.model.ProviderTelemetry
 import com.example.model.SplitLayout
 import com.example.model.SplitLayoutHelper
 import com.example.model.StudioJob
@@ -53,10 +56,10 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
 
@@ -79,7 +82,10 @@ data class VnixUiState(
     val activeTrack: List<TrackKeyframe> = emptyList(),
     val isTrackingMotion: Boolean = false,
     val capabilities: DeviceCapabilities? = null,
-    val aiLabState: AiLabUiState = AiLabUiState()
+    val aiLabState: AiLabUiState = AiLabUiState(),
+    val telemetryMap: Map<AiProvider, ProviderTelemetry> = emptyMap(),
+    val dailyUsage: List<DailyAiUsage> = emptyList(),
+    val testingProviders: Set<AiProvider> = emptySet()
 ) {
     val activeVideo: VideoEntity?
         get() = videos.firstOrNull { it.id == activeVideoId } ?: videos.firstOrNull()
@@ -89,6 +95,9 @@ data class VnixUiState(
 
     val activeJob: StudioJob?
         get() = jobs.firstOrNull { it.status == JobStatus.RUNNING || it.status == JobStatus.QUEUED }
+
+    val smartDecision: CloudAiClipAdvisor.SmartSelectionDecision
+        get() = CloudAiClipAdvisor.chooseSmartProvider(settings, telemetryMap)
 }
 
 sealed interface StudioEvent {
@@ -122,6 +131,7 @@ class VnixViewModel(application: Application) : AndroidViewModel(application) {
     private val jobsFlow = MutableStateFlow<List<StudioJob>>(emptyList())
     private val capabilitiesFlow = MutableStateFlow<DeviceCapabilities?>(null)
     private val aiLabStateFlow = MutableStateFlow(AiLabUiState())
+    private val testingProvidersFlow = MutableStateFlow<Set<AiProvider>>(emptySet())
     private var aiLabJob: Job? = null
 
     private val _events = MutableSharedFlow<StudioEvent>(extraBufferCapacity = 16)
@@ -150,12 +160,21 @@ class VnixViewModel(application: Application) : AndroidViewModel(application) {
         SelectionData(vidId, clipId, track, tracking, jobs)
     }
 
+    private val aiMonitoringFlow = combine(
+        settingsRepository.telemetryFlow,
+        settingsRepository.dailyUsageFlow,
+        testingProvidersFlow
+    ) { telemetry, dailyUsage, testing ->
+        AiMonitoringData(telemetry, dailyUsage, testing)
+    }
+
     val uiState: StateFlow<VnixUiState> = combine(
         baseDataFlow,
         selectionFlow,
         capabilitiesFlow,
-        aiLabStateFlow
-    ) { data, sel, caps, aiLab ->
+        aiLabStateFlow,
+        aiMonitoringFlow
+    ) { data, sel, caps, aiLab, aiMon ->
         val resolvedVideoId = sel.videoId?.takeIf { id -> data.videos.any { it.id == id } }
             ?: data.videos.firstOrNull()?.id
         val resolvedVideo = data.videos.firstOrNull { it.id == resolvedVideoId }
@@ -174,7 +193,10 @@ class VnixViewModel(application: Application) : AndroidViewModel(application) {
             activeTrack = sel.track,
             isTrackingMotion = sel.tracking,
             capabilities = caps,
-            aiLabState = aiLab
+            aiLabState = aiLab,
+            telemetryMap = aiMon.telemetryMap,
+            dailyUsage = aiMon.dailyUsage,
+            testingProviders = aiMon.testingProviders
         )
     }.stateIn(
         scope = viewModelScope,
@@ -789,14 +811,55 @@ class VnixViewModel(application: Application) : AndroidViewModel(application) {
     fun updateAiConfig(provider: AiProvider, groqKey: String, geminiKey: String) {
         viewModelScope.launch {
             val current = settingsRepository.getSettings()
+            val cleanGroq = groqKey.trim()
+            val cleanGemini = geminiKey.trim()
             settingsRepository.updateSettings(
                 current.copy(
                     aiProvider = provider,
-                    groqApiKey = groqKey.trim(),
-                    geminiApiKey = geminiKey.trim()
+                    groqApiKey = cleanGroq,
+                    geminiApiKey = cleanGemini
                 )
             )
+            if (cleanGroq != current.groqApiKey) {
+                if (cleanGroq.isBlank()) settingsRepository.clearProviderTelemetry(AiProvider.GROQ)
+                else settingsRepository.saveProviderTelemetry(
+                    ProviderTelemetry(providerId = AiProvider.GROQ.id, status = AiConnectionStatus.UNTESTED)
+                )
+            }
+            if (cleanGemini != current.geminiApiKey) {
+                if (cleanGemini.isBlank()) settingsRepository.clearProviderTelemetry(AiProvider.GEMINI)
+                else settingsRepository.saveProviderTelemetry(
+                    ProviderTelemetry(providerId = AiProvider.GEMINI.id, status = AiConnectionStatus.UNTESTED)
+                )
+            }
             emitToast("Configuração de IA (${provider.label}) salva no aparelho!")
+        }
+    }
+
+    fun saveApiKey(provider: AiProvider, rawKey: String) {
+        viewModelScope.launch {
+            val cleanKey = rawKey.trim()
+            val current = settingsRepository.getSettings()
+            val updated = when (provider) {
+                AiProvider.GROQ -> current.copy(groqApiKey = cleanKey)
+                AiProvider.GEMINI -> current.copy(geminiApiKey = cleanKey)
+            }
+            settingsRepository.updateSettings(updated)
+            if (cleanKey.isBlank()) {
+                settingsRepository.clearProviderTelemetry(provider)
+                emitToast("Chave da ${provider.label} removida.")
+            } else {
+                val prevKey = current.keyFor(provider)
+                if (prevKey != cleanKey) {
+                    settingsRepository.saveProviderTelemetry(
+                        ProviderTelemetry(
+                            providerId = provider.id,
+                            status = AiConnectionStatus.UNTESTED
+                        )
+                    )
+                }
+                emitToast("Chave da ${provider.label} salva com segurança!")
+            }
         }
     }
 
@@ -808,7 +871,82 @@ class VnixViewModel(application: Application) : AndroidViewModel(application) {
                 AiProvider.GEMINI -> current.copy(geminiApiKey = "")
             }
             settingsRepository.updateSettings(updated)
+            settingsRepository.clearProviderTelemetry(provider)
             emitToast("Chave da ${provider.label} removida.")
+        }
+    }
+
+    fun setSmartAiMode(enabled: Boolean) {
+        viewModelScope.launch {
+            val current = settingsRepository.getSettings()
+            settingsRepository.updateSettings(current.copy(smartAiMode = enabled))
+            emitToast(
+                if (enabled) "Modo Inteligente ativado!"
+                else "Seleção manual de IA ativada."
+            )
+        }
+    }
+
+    fun setManualAiProvider(provider: AiProvider) {
+        viewModelScope.launch {
+            val current = settingsRepository.getSettings()
+            settingsRepository.updateSettings(
+                current.copy(aiProvider = provider, smartAiMode = false)
+            )
+            emitToast("IA definida para ${provider.label}.")
+        }
+    }
+
+    fun testApiConnection(provider: AiProvider, keyOverride: String? = null) {
+        if (provider in testingProvidersFlow.value) return
+        viewModelScope.launch {
+            testingProvidersFlow.update { it + provider }
+            try {
+                val current = settingsRepository.getSettings()
+                val keyToTest = (keyOverride ?: current.keyFor(provider)).trim()
+                if (keyOverride != null && keyToTest != current.keyFor(provider)) {
+                    val updated = when (provider) {
+                        AiProvider.GROQ -> current.copy(groqApiKey = keyToTest)
+                        AiProvider.GEMINI -> current.copy(geminiApiKey = keyToTest)
+                    }
+                    settingsRepository.updateSettings(updated)
+                }
+                val outcome = CloudAiClipAdvisor.testConnection(provider, keyToTest)
+                settingsRepository.saveProviderTelemetry(outcome.telemetry)
+                if (outcome.tokensUsed > 0 || outcome.requestsCount > 0) {
+                    settingsRepository.recordAiUsage(
+                        provider = provider,
+                        tokensUsed = outcome.tokensUsed,
+                        requestsCount = outcome.requestsCount
+                    )
+                }
+                emitToast(
+                    message = outcome.message,
+                    isError = outcome.telemetry.status != AiConnectionStatus.CONNECTED &&
+                        outcome.telemetry.status != AiConnectionStatus.UNCONFIGURED
+                )
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+                val msg = t.message ?: "Erro ao testar ${provider.label}."
+                settingsRepository.saveProviderTelemetry(
+                    ProviderTelemetry(
+                        providerId = provider.id,
+                        status = AiConnectionStatus.ERROR,
+                        lastCheckedAtMs = System.currentTimeMillis(),
+                        lastError = msg
+                    )
+                )
+                emitToast(msg, isError = true)
+            } finally {
+                testingProvidersFlow.update { it - provider }
+            }
+        }
+    }
+
+    fun clearAiUsageHistory() {
+        viewModelScope.launch {
+            settingsRepository.clearDailyUsageHistory()
+            emitToast("Histórico de consumo diário limpo.")
         }
     }
 
@@ -824,10 +962,12 @@ class VnixViewModel(application: Application) : AndroidViewModel(application) {
         aiLabJob?.cancel()
         aiLabJob = viewModelScope.launch {
             val settings = settingsRepository.getSettings()
-            val provider = settings.aiProvider
-            val apiKey = settings.activeApiKey
-            if (apiKey.isBlank()) {
-                val msg = "Cole e salve sua chave da API (${provider.label}) antes de testar."
+            val telemetry = settingsRepository.telemetryFlow.first()
+            val decision = CloudAiClipAdvisor.chooseSmartProvider(settings, telemetry)
+            val primary = decision.primary
+
+            if (primary == null || settings.keyFor(primary).isBlank()) {
+                val msg = "Nenhuma chave API configurada. Adicione Groq ou Gemini na aba Config."
                 aiLabStateFlow.update {
                     it.copy(isLoading = false, statusMessage = "", errorMessage = msg)
                 }
@@ -838,16 +978,17 @@ class VnixViewModel(application: Application) : AndroidViewModel(application) {
             aiLabStateFlow.update {
                 it.copy(
                     isLoading = true,
-                    statusMessage = "Lendo legendas e dados do clipe...",
+                    statusMessage = "${decision.reason} — lendo legendas...",
                     errorMessage = null
                 )
             }
 
-            try {
-                val existingCaptions = repository.decodeCaptions(clip.captionsJson)
-                val res = CloudAiClipAdvisor.analyzeClipWithCloudAi(
+            val existingCaptions = repository.decodeCaptions(clip.captionsJson)
+
+            suspend fun executeFor(provider: AiProvider): CloudAiClipAdvisor.AiAnalysisOutcome {
+                val outcome = CloudAiClipAdvisor.analyzeClipWithCloudAi(
                     provider = provider,
-                    apiKey = apiKey,
+                    apiKey = settings.keyFor(provider),
                     video = video,
                     clip = clip,
                     clipCaptions = existingCaptions,
@@ -855,15 +996,61 @@ class VnixViewModel(application: Application) : AndroidViewModel(application) {
                         aiLabStateFlow.update { state -> state.copy(statusMessage = msg) }
                     }
                 )
+                settingsRepository.saveProviderTelemetry(outcome.telemetry)
+                settingsRepository.recordAiUsage(
+                    provider = provider,
+                    tokensUsed = outcome.tokensUsed,
+                    requestsCount = 1
+                )
+                return outcome
+            }
+
+            try {
+                val outcome = executeFor(primary)
                 aiLabStateFlow.value = AiLabUiState(
                     isLoading = false,
                     statusMessage = "Concluído!",
                     errorMessage = null,
-                    result = res
+                    result = outcome.result
                 )
-                emitToast("Nota de viralização: ${res.viralScore}/100!")
+                emitToast("Nota de viralização: ${outcome.result.viralScore}/100!")
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
+                if (t is CloudAiClipAdvisor.AiAnalysisException) {
+                    settingsRepository.saveProviderTelemetry(t.telemetry)
+                }
+
+                val fallback = decision.fallback
+                if (settings.smartAiMode && fallback != null && settings.keyFor(fallback).isNotBlank()) {
+                    aiLabStateFlow.update {
+                        it.copy(
+                            statusMessage = "${primary.label} indisponível/limite. Modo Inteligente alternando para ${fallback.label}..."
+                        )
+                    }
+                    try {
+                        val fbOutcome = executeFor(fallback)
+                        aiLabStateFlow.value = AiLabUiState(
+                            isLoading = false,
+                            statusMessage = "Concluído via ${fallback.label}!",
+                            errorMessage = null,
+                            result = fbOutcome.result
+                        )
+                        emitToast("Alternado para ${fallback.label} • Nota ${fbOutcome.result.viralScore}/100!")
+                        return@launch
+                    } catch (fbErr: Throwable) {
+                        if (fbErr is CancellationException) throw fbErr
+                        if (fbErr is CloudAiClipAdvisor.AiAnalysisException) {
+                            settingsRepository.saveProviderTelemetry(fbErr.telemetry)
+                        }
+                        val combinedMsg = "${primary.label}: ${t.message} | ${fallback.label}: ${fbErr.message}"
+                        aiLabStateFlow.update {
+                            it.copy(isLoading = false, statusMessage = "", errorMessage = combinedMsg)
+                        }
+                        emitToast(fbErr.message ?: "Falha nas APIs configuradas.", isError = true)
+                        return@launch
+                    }
+                }
+
                 val msg = t.message ?: "Falha ao consultar a API de IA."
                 aiLabStateFlow.update {
                     it.copy(
@@ -953,5 +1140,11 @@ class VnixViewModel(application: Application) : AndroidViewModel(application) {
         val track: List<TrackKeyframe>,
         val tracking: Boolean,
         val jobs: List<StudioJob>
+    )
+
+    private data class AiMonitoringData(
+        val telemetryMap: Map<AiProvider, ProviderTelemetry>,
+        val dailyUsage: List<DailyAiUsage>,
+        val testingProviders: Set<AiProvider>
     )
 }

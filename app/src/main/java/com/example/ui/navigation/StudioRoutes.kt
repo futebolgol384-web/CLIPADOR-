@@ -7,12 +7,14 @@ import androidx.compose.material.icons.filled.ContentCut
 import androidx.compose.material.icons.filled.Dashboard
 import androidx.compose.material.icons.filled.FileDownload
 import androidx.compose.material.icons.filled.RocketLaunch
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.outlined.Analytics
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.ContentCut
 import androidx.compose.material.icons.outlined.Dashboard
 import androidx.compose.material.icons.outlined.FileDownload
 import androidx.compose.material.icons.outlined.RocketLaunch
+import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.ui.graphics.vector.ImageVector
 import kotlinx.serialization.Serializable
 
@@ -22,6 +24,7 @@ import kotlinx.serialization.Serializable
 @Serializable data object AiLabRoute
 @Serializable data object EditorRoute
 @Serializable data object ExportsRoute
+@Serializable data object SettingsRoute
 
 data class StudioTab(
     val route: Any,
@@ -73,5 +76,12 @@ val studioTabs = listOf(
         testTag = "nav_exports",
         selectedIcon = Icons.Filled.RocketLaunch,
         unselectedIcon = Icons.Outlined.RocketLaunch
+    ),
+    StudioTab(
+        route = SettingsRoute,
+        label = "Config",
+        testTag = "nav_settings",
+        selectedIcon = Icons.Filled.Settings,
+        unselectedIcon = Icons.Outlined.Settings
     )
 )

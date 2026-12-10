@@ -63,6 +63,7 @@ import com.example.ui.navigation.DashboardRoute
 import com.example.ui.navigation.EditorRoute
 import com.example.ui.navigation.ExportsRoute
 import com.example.ui.navigation.ImportRoute
+import com.example.ui.navigation.SettingsRoute
 import com.example.ui.navigation.studioTabs
 import com.example.ui.screens.AiLabScreen
 import com.example.ui.screens.AnalysisScreen
@@ -70,6 +71,7 @@ import com.example.ui.screens.DashboardScreen
 import com.example.ui.screens.EditorScreen
 import com.example.ui.screens.ExportsAndSettingsScreen
 import com.example.ui.screens.ImportScreen
+import com.example.ui.screens.SettingsScreen
 import com.example.ui.theme.VnixBg
 import com.example.ui.theme.VnixClipadorTheme
 import com.example.ui.theme.VnixCoral
@@ -190,7 +192,7 @@ fun VnixStudioApp(viewModel: VnixViewModel) {
                                         text = tab.label,
                                         maxLines = 1,
                                         softWrap = false,
-                                        fontSize = 10.sp,
+                                        fontSize = 9.sp,
                                         overflow = TextOverflow.Ellipsis
                                     )
                                 },
@@ -317,10 +319,6 @@ fun VnixStudioApp(viewModel: VnixViewModel) {
                                     uiState = uiState,
                                     onSelectVideo = { vidId -> viewModel.selectVideo(vidId) },
                                     onSelectClip = { clipId -> viewModel.selectClip(clipId) },
-                                    onSaveAiConfig = { provider, groqKey, geminiKey ->
-                                        viewModel.updateAiConfig(provider, groqKey, geminiKey)
-                                    },
-                                    onClearAiKey = { provider -> viewModel.clearAiKey(provider) },
                                     onAnalyzeClipWithAi = { clipId ->
                                         viewModel.analyzeClipWithAi(clipId)
                                     },
@@ -333,7 +331,8 @@ fun VnixStudioApp(viewModel: VnixViewModel) {
                                     },
                                     onCopyHashtagsFeedback = { msg -> viewModel.emitToast(msg) },
                                     onGoToAnalysis = { navigateToTab(AnalysisRoute) },
-                                    onGoToImport = { navigateToTab(ImportRoute) }
+                                    onGoToImport = { navigateToTab(ImportRoute) },
+                                    onOpenSettings = { navigateToTab(SettingsRoute) }
                                 )
                             }
 
@@ -387,6 +386,20 @@ fun VnixStudioApp(viewModel: VnixViewModel) {
                                     onCleanupCache = { viewModel.cleanupTempCache() },
                                     previewExportExternal = previewExport,
                                     onSetPreviewExport = { exp -> previewExport = exp }
+                                )
+                            }
+
+                            composable<SettingsRoute> {
+                                SettingsScreen(
+                                    uiState = uiState,
+                                    onSaveApiKey = { provider, key -> viewModel.saveApiKey(provider, key) },
+                                    onRemoveApiKey = { provider -> viewModel.clearAiKey(provider) },
+                                    onTestConnection = { provider, draft -> viewModel.testApiConnection(provider, draft) },
+                                    onSetSmartAiMode = { enabled -> viewModel.setSmartAiMode(enabled) },
+                                    onSetManualAiProvider = { provider -> viewModel.setManualAiProvider(provider) },
+                                    onClearUsageHistory = { viewModel.clearAiUsageHistory() },
+                                    onUpdateSettings = { s -> viewModel.updateSettings(s) },
+                                    onCleanupCache = { viewModel.cleanupTempCache() }
                                 )
                             }
                         }

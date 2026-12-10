@@ -120,12 +120,52 @@ enum class AiProvider(
     val label: String,
     val hintUrl: String
 ) {
-    GROQ("groq", "Groq (Whisper + IA)", "console.groq.com/keys"),
+    GROQ("groq", "Groq (Llama)", "console.groq.com/keys"),
     GEMINI("gemini", "Google Gemini", "aistudio.google.com/apikey");
 
     companion object {
         fun fromId(id: String): AiProvider = entries.firstOrNull { it.id == id } ?: GROQ
     }
+}
+
+@Serializable
+enum class AiConnectionStatus(val label: String) {
+    UNCONFIGURED("Sem chave"),
+    UNTESTED("Não testado"),
+    CONNECTED("Conectado"),
+    RATE_LIMITED("Limite atingido"),
+    ERROR("Erro de conexão")
+}
+
+@Serializable
+data class ProviderTelemetry(
+    val providerId: String,
+    val status: AiConnectionStatus = AiConnectionStatus.UNCONFIGURED,
+    val lastCheckedAtMs: Long? = null,
+    val latencyMs: Long? = null,
+    val activeModel: String? = null,
+    val availableModelsCount: Int = 0,
+    val lastError: String? = null,
+    val lastHttpCode: Int? = null,
+    val limitRequests: Int? = null,
+    val remainingRequests: Int? = null,
+    val resetRequestsRaw: String? = null,
+    val limitTokens: Int? = null,
+    val remainingTokens: Int? = null,
+    val resetTokensRaw: String? = null,
+    val quotaHeadersAvailable: Boolean = false
+)
+
+@Serializable
+data class DailyAiUsage(
+    val date: String,
+    val groqTokens: Long = 0L,
+    val groqRequests: Int = 0,
+    val geminiTokens: Long = 0L,
+    val geminiRequests: Int = 0
+) {
+    val totalTokens: Long get() = groqTokens + geminiTokens
+    val totalRequests: Int get() = groqRequests + geminiRequests
 }
 
 data class AiLabAnalysisResult(
@@ -139,7 +179,11 @@ data class AiLabAnalysisResult(
     val suggestedTitles: List<String>,
     val suggestedPostCaption: String,
     val hashtags: List<String>,
-    val usedCaptionsCount: Int
+    val usedCaptionsCount: Int,
+    val tokensUsed: Int? = null,
+    val promptTokens: Int? = null,
+    val completionTokens: Int? = null,
+    val latencyMs: Long = 0L
 )
 
 data class StudioSettings(
@@ -154,14 +198,17 @@ data class StudioSettings(
     val autoSaveGallery: Boolean = true,
     val liteMode: Boolean = false,
     val aiProvider: AiProvider = AiProvider.GROQ,
+    val smartAiMode: Boolean = true,
     val groqApiKey: String = "",
     val geminiApiKey: String = ""
 ) {
     val activeApiKey: String
-        get() = when (aiProvider) {
-            AiProvider.GROQ -> groqApiKey.trim()
-            AiProvider.GEMINI -> geminiApiKey.trim()
-        }
+        get() = keyFor(aiProvider)
+
+    fun keyFor(provider: AiProvider): String = when (provider) {
+        AiProvider.GROQ -> groqApiKey.trim()
+        AiProvider.GEMINI -> geminiApiKey.trim()
+    }
 }
 
 enum class JobKind {

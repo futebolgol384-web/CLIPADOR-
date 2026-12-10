@@ -7,16 +7,20 @@ import com.example.engine.MotionTracker
 import com.example.engine.SignalAnalyzer
 import com.example.media.CaptionRenderer
 import com.example.media.MediaProbe
+import com.example.model.AiConnectionStatus
+import com.example.model.AiProvider
 import com.example.model.AnalysisFocusMode
 import com.example.model.CaptionFontOption
 import com.example.model.CaptionPreset
 import com.example.model.CaptionSegment
 import com.example.model.CaptionStyle
 import com.example.model.CaptionStyleHelper
+import com.example.model.ProviderTelemetry
 import com.example.model.SceneEvent
 import com.example.model.SilenceInterval
 import com.example.model.SplitLayout
 import com.example.model.SplitLayoutHelper
+import com.example.model.StudioSettings
 import com.example.model.TrackKeyframe
 import com.example.model.VideoResolution
 import kotlinx.serialization.json.Json
@@ -748,5 +752,86 @@ class VnixEngineUnitTest {
         )
         assertEquals(78, parsedThink.viralScore)
         assertEquals("Título Top", parsedThink.bestTitle)
+    }
+
+    @Test
+    fun cloudAiTelemetry_parsesRealUsageHeadersAndSmartRouting() {
+        val groqBody = """
+            {"usage":{"prompt_tokens":412,"completion_tokens":138,"total_tokens":550}}
+        """.trimIndent()
+        val groqUsage = CloudAiClipAdvisor.parseGroqTokenUsage(groqBody)
+        assertEquals(412, groqUsage.promptTokens)
+        assertEquals(138, groqUsage.completionTokens)
+        assertEquals(550, groqUsage.totalTokens)
+
+        val geminiBody = """
+            {"usageMetadata":{"promptTokenCount":320,"candidatesTokenCount":140,"totalTokenCount":460}}
+        """.trimIndent()
+        val geminiUsage = CloudAiClipAdvisor.parseGeminiTokenUsage(geminiBody)
+        assertEquals(320, geminiUsage.promptTokens)
+        assertEquals(140, geminiUsage.completionTokens)
+        assertEquals(460, geminiUsage.totalTokens)
+
+        val groqHeaders = mapOf(
+            "x-ratelimit-limit-requests" to "1000",
+            "x-ratelimit-remaining-requests" to "985",
+            "x-ratelimit-reset-requests" to "2h14m3.2s",
+            "x-ratelimit-limit-tokens" to "12000",
+            "x-ratelimit-remaining-tokens" to "11450",
+            "x-ratelimit-reset-tokens" to "4.5s"
+        )
+        val groqTel = CloudAiClipAdvisor.buildGroqTelemetryFromHeaders(
+            headers = groqHeaders,
+            status = AiConnectionStatus.CONNECTED,
+            nowMs = 1000L,
+            latencyMs = 240L,
+            activeModel = "llama-3.3-70b-versatile",
+            availableModelsCount = 5,
+            lastError = null,
+            httpCode = 200
+        )
+        assertTrue(groqTel.quotaHeadersAvailable)
+        assertEquals(1000, groqTel.limitRequests)
+        assertEquals(985, groqTel.remainingRequests)
+        assertEquals(12000, groqTel.limitTokens)
+        assertEquals(11450, groqTel.remainingTokens)
+        assertEquals("2h 14m", CloudAiClipAdvisor.formatRateLimitResetPt(groqTel.resetRequestsRaw))
+        assertEquals("5s", CloudAiClipAdvisor.formatRateLimitResetPt(groqTel.resetTokensRaw))
+
+        val bothConfigured = StudioSettings(
+            smartAiMode = true,
+            aiProvider = AiProvider.GEMINI,
+            groqApiKey = "gsk_test",
+            geminiApiKey = "AIza_test"
+        )
+        val geminiTel = ProviderTelemetry(
+            providerId = AiProvider.GEMINI.id,
+            status = AiConnectionStatus.CONNECTED
+        )
+
+        // Healthy Groq + Gemini -> Smart Mode prioritizes Groq (with Gemini fallback)
+        val pickHealthy = CloudAiClipAdvisor.chooseSmartProvider(
+            settings = bothConfigured,
+            telemetryMap = mapOf(AiProvider.GROQ to groqTel, AiProvider.GEMINI to geminiTel)
+        )
+        assertEquals(AiProvider.GROQ, pickHealthy.primary)
+        assertEquals(AiProvider.GEMINI, pickHealthy.fallback)
+
+        // Rate-limited Groq -> Smart Mode auto-switches to Gemini
+        val groqExhausted = groqTel.copy(status = AiConnectionStatus.RATE_LIMITED, remainingRequests = 0)
+        val pickFallback = CloudAiClipAdvisor.chooseSmartProvider(
+            settings = bothConfigured,
+            telemetryMap = mapOf(AiProvider.GROQ to groqExhausted, AiProvider.GEMINI to geminiTel)
+        )
+        assertEquals(AiProvider.GEMINI, pickFallback.primary)
+
+        // Manual mode respects aiProvider = GEMINI directly
+        val manualGemini = bothConfigured.copy(smartAiMode = false, aiProvider = AiProvider.GEMINI)
+        val pickManual = CloudAiClipAdvisor.chooseSmartProvider(
+            settings = manualGemini,
+            telemetryMap = mapOf(AiProvider.GROQ to groqTel, AiProvider.GEMINI to geminiTel)
+        )
+        assertEquals(AiProvider.GEMINI, pickManual.primary)
+        assertEquals(null, pickManual.fallback)
     }
 }
