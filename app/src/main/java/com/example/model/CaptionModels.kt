@@ -57,7 +57,8 @@ data class CaptionStyle(
     val uppercase: Boolean = true,
     val bold: Boolean = true,
     val positionY: Float = 0.76f,
-    val maxWordsPerChunk: Int = 4
+    val maxWordsPerChunk: Int = 4,
+    val syncOffsetMs: Int = 0
 )
 
 enum class CaptionPreset(
@@ -211,7 +212,8 @@ object CaptionStyleHelper {
             bgAlpha = style.bgAlpha.coerceIn(0f, 0.98f),
             bgCornerRadius = style.bgCornerRadius.coerceIn(0f, 36f),
             positionY = style.positionY.coerceIn(0.08f, 0.92f),
-            maxWordsPerChunk = style.maxWordsPerChunk.coerceIn(1, 8)
+            maxWordsPerChunk = style.maxWordsPerChunk.coerceIn(1, 8),
+            syncOffsetMs = style.syncOffsetMs.coerceIn(-1000, 1000)
         )
     }
 

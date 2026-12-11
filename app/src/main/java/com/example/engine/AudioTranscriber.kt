@@ -30,7 +30,10 @@ data class ClipTranscriptionResult(
     val statusMessage: String,
     val usedPlaceholderSlots: Boolean,
     val groqTelemetry: ProviderTelemetry? = null,
-    val usedGroqWhisper: Boolean = false
+    val usedGroqWhisper: Boolean = false,
+    val modelUsed: String? = null,
+    val wordsCount: Int = 0,
+    val errorMessage: String? = null
 )
 
 object AudioTranscriber {
@@ -54,7 +57,8 @@ object AudioTranscriber {
                 segments = slots,
                 transcribedCount = 0,
                 statusMessage = "Streams (.m3u8/.mpd) não permitem decodificar o áudio localmente. Use o microfone de cada linha ou digite abaixo.",
-                usedPlaceholderSlots = true
+                usedPlaceholderSlots = true,
+                errorMessage = "Streams (.m3u8/.mpd) não permitem decodificar o áudio localmente."
             )
         }
 
@@ -72,8 +76,9 @@ object AudioTranscriber {
 
         var capturedGroqTelemetry: ProviderTelemetry? = null
         var groqFallbackNote: String? = null
+        var groqErrorMsg: String? = null
         if (cleanGroqKey.isNotEmpty() && extracted.fullPcm16kMonoLe.size >= 3200) {
-            onProgress("Sincronizando palavras via Whisper (Groq)...")
+            onProgress("Transcrevendo com Groq Whisper (whisper-large-v3-turbo)...")
             try {
                 val wavBytes = CaptionTools.encodePcm16kMonoToWavBytes(extracted.fullPcm16kMonoLe, sampleRate = 16000)
                 val whisperRes = CloudAiClipAdvisor.transcribeWavWithGroqWhisper(
@@ -88,10 +93,23 @@ object AudioTranscriber {
                     return ClipTranscriptionResult(
                         segments = whisperRes.segments,
                         transcribedCount = whisperRes.segments.size,
-                        statusMessage = "${whisperRes.segments.size} legenda(s) sincronizadas palavra por palavra (${whisperRes.modelUsed})!",
+                        statusMessage = "${whisperRes.segments.size} bloco(s) e ${whisperRes.wordsCount} palavra(s) transcritas via ${whisperRes.modelUsed}!",
                         usedPlaceholderSlots = false,
                         groqTelemetry = capturedGroqTelemetry,
-                        usedGroqWhisper = true
+                        usedGroqWhisper = true,
+                        modelUsed = whisperRes.modelUsed,
+                        wordsCount = whisperRes.wordsCount
+                    )
+                } else {
+                    return ClipTranscriptionResult(
+                        segments = emptyList(),
+                        transcribedCount = 0,
+                        statusMessage = "Groq Whisper (${whisperRes.modelUsed}) não detectou fala audível neste trecho.",
+                        usedPlaceholderSlots = true,
+                        groqTelemetry = capturedGroqTelemetry,
+                        usedGroqWhisper = true,
+                        modelUsed = whisperRes.modelUsed,
+                        wordsCount = 0
                     )
                 }
             } catch (t: Throwable) {
@@ -99,8 +117,12 @@ object AudioTranscriber {
                 if (t is CloudAiClipAdvisor.AiAnalysisException) {
                     capturedGroqTelemetry = t.telemetry
                 }
-                groqFallbackNote = "Whisper offline/limite (${t.message?.take(60)}); usando voz local."
+                val errText = t.message?.takeIf { it.isNotBlank() } ?: "Falha na API Groq Whisper."
+                groqErrorMsg = errText
+                groqFallbackNote = "Groq Whisper indisponível (${errText.take(65)}); tentando voz local."
             }
+        } else if (cleanGroqKey.isNotEmpty()) {
+            groqErrorMsg = "Não foi possível extrair áudio PCM suficiente deste trecho para enviar ao Whisper."
         }
 
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
@@ -211,9 +233,12 @@ object AudioTranscriber {
             return ClipTranscriptionResult(
                 segments = resultSegments.sortedBy { it.startSec },
                 transcribedCount = resultSegments.size,
-                statusMessage = "${resultSegments.size} legenda(s) transcrita(s) do áudio do clipe ($transcribedPhraseCount/${phraseWindows.size} falas)$suffix.",
+                statusMessage = "${resultSegments.size} legenda(s) transcrita(s) localmente ($transcribedPhraseCount/${phraseWindows.size} falas)$suffix.",
                 usedPlaceholderSlots = false,
-                groqTelemetry = capturedGroqTelemetry
+                groqTelemetry = capturedGroqTelemetry,
+                usedGroqWhisper = false,
+                modelUsed = "Reconhecimento Local (Android)",
+                wordsCount = resultSegments.sumOf { it.text.split(Regex("\\s+")).count { w -> w.isNotEmpty() } }
             )
         }
 
@@ -226,12 +251,14 @@ object AudioTranscriber {
             SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Sem conexão para o serviço de fala do aparelho (ou baixe o pacote offline nas configurações do Google)."
             else -> "O serviço de voz do aparelho não retornou texto para este trecho (música/ruído ou aparelho sem suporte a arquivo de áudio)."
         }
+        val combinedReason = if (!groqErrorMsg.isNullOrBlank()) "$groqErrorMsg • $reason" else reason
         return ClipTranscriptionResult(
             segments = slots,
             transcribedCount = 0,
-            statusMessage = "$reason Foram criados ${slots.size} tempos em branco para ditar com o microfone de cada linha ou digitar.",
+            statusMessage = "$combinedReason Foram criados ${slots.size} tempos em branco para ditar ou digitar.",
             usedPlaceholderSlots = true,
-            groqTelemetry = capturedGroqTelemetry
+            groqTelemetry = capturedGroqTelemetry,
+            errorMessage = groqErrorMsg ?: reason
         )
     }
 

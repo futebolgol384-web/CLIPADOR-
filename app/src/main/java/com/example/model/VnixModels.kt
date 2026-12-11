@@ -120,7 +120,7 @@ enum class AiProvider(
     val label: String,
     val hintUrl: String
 ) {
-    GROQ("groq", "Groq (Llama)", "console.groq.com/keys"),
+    GROQ("groq", "Groq (Whisper)", "console.groq.com/keys"),
     GEMINI("gemini", "Google Gemini", "aistudio.google.com/apikey");
 
     companion object {
@@ -168,22 +168,23 @@ data class DailyAiUsage(
     val totalRequests: Int get() = groqRequests + geminiRequests
 }
 
-data class AiLabAnalysisResult(
-    val clipId: String,
-    val clipTitle: String,
-    val providerLabel: String,
-    val viralScore: Int,
-    val verdictSummary: String,
-    val improvementTips: List<String>,
-    val bestTitle: String,
-    val suggestedTitles: List<String>,
-    val suggestedPostCaption: String,
-    val hashtags: List<String>,
-    val usedCaptionsCount: Int,
+@Serializable
+data class GeminiClipContext(
+    val streamerName: String = "",
+    val contentType: String = "",
+    val extraContext: String = ""
+)
+
+@Serializable
+data class GeminiChatMessage(
+    val id: String,
+    val role: String, // "user" or "model"
+    val text: String,
+    val timestampMs: Long = System.currentTimeMillis(),
+    val modelUsed: String? = null,
     val tokensUsed: Int? = null,
-    val promptTokens: Int? = null,
-    val completionTokens: Int? = null,
-    val latencyMs: Long = 0L
+    val latencyMs: Long = 0L,
+    val suggestedTitles: List<String> = emptyList()
 )
 
 data class StudioSettings(

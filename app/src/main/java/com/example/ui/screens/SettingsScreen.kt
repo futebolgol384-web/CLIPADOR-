@@ -23,7 +23,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.BarChart
-import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CleaningServices
 import androidx.compose.material.icons.filled.DeleteOutline
@@ -100,8 +99,6 @@ fun SettingsScreen(
     onSaveApiKey: (AiProvider, String) -> Unit,
     onRemoveApiKey: (AiProvider) -> Unit,
     onTestConnection: (AiProvider, String?) -> Unit,
-    onSetSmartAiMode: (Boolean) -> Unit,
-    onSetManualAiProvider: (AiProvider) -> Unit,
     onClearUsageHistory: () -> Unit,
     onUpdateSettings: (StudioSettings) -> Unit,
     onCleanupCache: () -> Unit
@@ -119,17 +116,15 @@ fun SettingsScreen(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // 1. Hero & Smart AI Selection Card (Requirement 9)
+        // 1. Hero & AI Specialization Card (Groq = Whisper, Gemini = Conversational Assistant)
         item {
-            SmartAiModeCard(
+            AiSpecializationOverviewCard(
                 uiState = uiState,
-                todayUsage = todayUsage,
-                onSetSmartAiMode = onSetSmartAiMode,
-                onSetManualAiProvider = onSetManualAiProvider
+                todayUsage = todayUsage
             )
         }
 
-        // 2 & 3. Groq & Gemini API Management + Live Telemetry Cards (Requirements 1..8)
+        // 2 & 3. Independent Groq (Whisper) & Gemini API Management + Live Telemetry Cards
         items(AiProvider.entries.size, key = { AiProvider.entries[it].id }) { index ->
             val provider = AiProvider.entries[index]
             val telemetry = uiState.telemetryMap[provider] ?: ProviderTelemetry(
@@ -145,7 +140,7 @@ fun SettingsScreen(
                 savedKey = uiState.settings.keyFor(provider),
                 telemetry = telemetry,
                 isTesting = provider in uiState.testingProviders,
-                isPrimaryActive = uiState.smartDecision.primary == provider,
+                roleBadge = if (provider == AiProvider.GROQ) "Legendas Whisper" else "Chat & Títulos",
                 dailyUsageList = uiState.dailyUsage,
                 todayUsage = todayUsage,
                 onSaveKey = { draft -> onSaveApiKey(provider, draft) },
@@ -177,13 +172,10 @@ fun SettingsScreen(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun SmartAiModeCard(
+private fun AiSpecializationOverviewCard(
     uiState: VnixUiState,
-    todayUsage: DailyAiUsage?,
-    onSetSmartAiMode: (Boolean) -> Unit,
-    onSetManualAiProvider: (AiProvider) -> Unit
+    todayUsage: DailyAiUsage?
 ) {
-    val decision = uiState.smartDecision
     val groqConnected = uiState.telemetryMap[AiProvider.GROQ]?.status == AiConnectionStatus.CONNECTED
     val geminiConnected = uiState.telemetryMap[AiProvider.GEMINI]?.status == AiConnectionStatus.CONNECTED
     val activeKeysCount = AiProvider.entries.count { uiState.settings.keyFor(it).isNotBlank() }
@@ -216,11 +208,11 @@ private fun SmartAiModeCard(
                     )
                     Column {
                         Text(
-                            text = "Central de APIs & IA",
+                            text = "Central de APIs & IAs",
                             style = MaterialTheme.typography.titleLarge
                         )
                         Text(
-                            text = "Monitoramento real, chaves locais e roteamento",
+                            text = "Chaves independentes • funções separadas",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -232,7 +224,6 @@ private fun SmartAiModeCard(
                 )
             }
 
-            // Summary pills
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
@@ -242,7 +233,7 @@ private fun SmartAiModeCard(
                     accentColor = VnixCyan
                 )
                 MetricChip(
-                    label = "Análises hoje: ${todayUsage?.totalRequests ?: 0}",
+                    label = "Requisições hoje: ${todayUsage?.totalRequests ?: 0}",
                     accentColor = VnixPrimary
                 )
                 if (groqConnected || geminiConnected) {
@@ -259,91 +250,31 @@ private fun SmartAiModeCard(
 
             HorizontalDivider(color = VnixBorder)
 
-            // Modo Inteligente toggle
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(2.dp)
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.Bolt,
-                            contentDescription = null,
-                            tint = VnixCyan,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Text(
-                            text = "Modo Inteligente (Automático)",
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
-                    Text(
-                        text = "Escolhe a melhor API conectada e alterna automaticamente para a outra se atingir limite (HTTP 429) ou erro.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                Spacer(Modifier.width(8.dp))
-                Switch(
-                    checked = uiState.settings.smartAiMode,
-                    onCheckedChange = onSetSmartAiMode,
-                    modifier = Modifier.testTag("settings_smart_ai_switch")
-                )
-            }
-
             Surface(
                 color = VnixCardSoft,
-                shape = RoundedCornerShape(10.dp),
+                shape = RoundedCornerShape(12.dp),
                 border = BorderStroke(1.dp, VnixBorder),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Row(
-                    modifier = Modifier.padding(10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(8.dp)
-                            .clip(CircleShape)
-                            .background(if (decision.primary != null) VnixEmerald else VnixAmber)
+                    Text(
+                        text = "Divisão de Tarefas (VNIX 3.0)",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = VnixCyan
                     )
                     Text(
-                        text = decision.reason,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = if (decision.primary != null) VnixCyan else VnixAmber
-                    )
-                }
-            }
-
-            if (!uiState.settings.smartAiMode) {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(
-                        text = "Provedor Manual Selecionado:",
-                        style = MaterialTheme.typography.labelMedium,
+                        text = "• Groq (Whisper): responsável apenas por transcrever o áudio do clipe e gerar legendas com tempos por palavra em PT-BR.",
+                        style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        AiProvider.entries.forEach { provider ->
-                            FilterChip(
-                                selected = uiState.settings.aiProvider == provider,
-                                onClick = { onSetManualAiProvider(provider) },
-                                label = { Text(provider.label) },
-                                modifier = Modifier.testTag("settings_manual_provider_${provider.id}")
-                            )
-                        }
-                    }
+                    Text(
+                        text = "• Google Gemini: assistente conversacional exclusivo para títulos, descrições, # hashtags e frases de impacto com base na transcrição.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
             }
         }
@@ -357,7 +288,7 @@ private fun ProviderApiCard(
     savedKey: String,
     telemetry: ProviderTelemetry,
     isTesting: Boolean,
-    isPrimaryActive: Boolean,
+    roleBadge: String,
     dailyUsageList: List<DailyAiUsage>,
     todayUsage: DailyAiUsage?,
     onSaveKey: (String) -> Unit,
@@ -404,7 +335,7 @@ private fun ProviderApiCard(
         shape = RoundedCornerShape(16.dp),
         border = BorderStroke(
             width = 1.dp,
-            color = if (isPrimaryActive) VnixCyan.copy(alpha = 0.55f) else VnixBorder
+            color = VnixBorder
         ),
         colors = CardDefaults.cardColors(containerColor = VnixCard),
         modifier = Modifier
@@ -442,19 +373,17 @@ private fun ProviderApiCard(
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.Bold
                             )
-                            if (isPrimaryActive) {
-                                Surface(
-                                    color = VnixCyan.copy(alpha = 0.16f),
-                                    shape = CircleShape,
-                                    border = BorderStroke(1.dp, VnixCyan.copy(alpha = 0.45f))
-                                ) {
-                                    Text(
-                                        text = "Principal",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = VnixCyan,
-                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
-                                    )
-                                }
+                            Surface(
+                                color = VnixCyan.copy(alpha = 0.16f),
+                                shape = CircleShape,
+                                border = BorderStroke(1.dp, VnixCyan.copy(alpha = 0.45f))
+                            ) {
+                                Text(
+                                    text = roleBadge,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = VnixCyan,
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                )
                             }
                         }
                         Text(

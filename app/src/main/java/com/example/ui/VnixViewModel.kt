@@ -15,18 +15,14 @@ import com.example.data.VideoEntity
 import com.example.data.VnixDatabase
 import com.example.data.VnixRepository
 import com.example.engine.AudioTranscriber
-import com.example.engine.CaptionAiGenerator
-import com.example.engine.CaptionAiResult
 import com.example.engine.CaptionTools
 import com.example.engine.ClipTranscriptionResult
 import com.example.engine.CloudAiClipAdvisor
 import com.example.engine.MotionTracker
-import com.example.engine.PlaceholderCaptionAiGenerator
 import com.example.engine.SignalAnalyzer
 import com.example.media.MediaProbe
 import com.example.media.VideoExporter
 import com.example.model.AiConnectionStatus
-import com.example.model.AiLabAnalysisResult
 import com.example.model.AiProvider
 import com.example.model.AnalysisFocusMode
 import com.example.model.AnalysisResultData
@@ -36,6 +32,8 @@ import com.example.model.CaptionStyleHelper
 import com.example.model.DailyAiUsage
 import com.example.model.DeviceCapabilities
 import com.example.model.ExportPreset
+import com.example.model.GeminiChatMessage
+import com.example.model.GeminiClipContext
 import com.example.model.JobKind
 import com.example.model.JobStatus
 import com.example.model.ProviderTelemetry
@@ -63,11 +61,25 @@ import kotlinx.coroutines.launch
 import java.io.File
 import java.util.UUID
 
-data class AiLabUiState(
-    val isLoading: Boolean = false,
+data class GroqWhisperLabUiState(
+    val isTranscribing: Boolean = false,
+    val progressMessage: String = "",
+    val statusMessage: String? = null,
+    val errorMessage: String? = null,
+    val activeModel: String? = null,
+    val wordsCount: Int = 0,
+    val segmentsCount: Int = 0,
+    val usedGroqWhisper: Boolean = false,
+    val clipId: String? = null
+)
+
+data class GeminiChatUiState(
+    val isSending: Boolean = false,
     val statusMessage: String = "",
     val errorMessage: String? = null,
-    val result: AiLabAnalysisResult? = null
+    val clipId: String? = null,
+    val context: GeminiClipContext = GeminiClipContext(),
+    val messages: List<GeminiChatMessage> = emptyList()
 )
 
 data class VnixUiState(
@@ -82,7 +94,8 @@ data class VnixUiState(
     val activeTrack: List<TrackKeyframe> = emptyList(),
     val isTrackingMotion: Boolean = false,
     val capabilities: DeviceCapabilities? = null,
-    val aiLabState: AiLabUiState = AiLabUiState(),
+    val groqWhisperState: GroqWhisperLabUiState = GroqWhisperLabUiState(),
+    val geminiChatState: GeminiChatUiState = GeminiChatUiState(),
     val telemetryMap: Map<AiProvider, ProviderTelemetry> = emptyMap(),
     val dailyUsage: List<DailyAiUsage> = emptyList(),
     val testingProviders: Set<AiProvider> = emptySet()
@@ -95,9 +108,6 @@ data class VnixUiState(
 
     val activeJob: StudioJob?
         get() = jobs.firstOrNull { it.status == JobStatus.RUNNING || it.status == JobStatus.QUEUED }
-
-    val smartDecision: CloudAiClipAdvisor.SmartSelectionDecision
-        get() = CloudAiClipAdvisor.chooseSmartProvider(settings, telemetryMap)
 }
 
 sealed interface StudioEvent {
@@ -122,7 +132,6 @@ class VnixViewModel(application: Application) : AndroidViewModel(application) {
 
     private val repository = VnixRepository(db)
     private val settingsRepository = SettingsRepository(application)
-    private val captionAiGenerator: CaptionAiGenerator = PlaceholderCaptionAiGenerator()
 
     private val activeVideoIdFlow = MutableStateFlow<String?>(null)
     private val activeClipIdFlow = MutableStateFlow<String?>(null)
@@ -130,9 +139,11 @@ class VnixViewModel(application: Application) : AndroidViewModel(application) {
     private val isTrackingFlow = MutableStateFlow(false)
     private val jobsFlow = MutableStateFlow<List<StudioJob>>(emptyList())
     private val capabilitiesFlow = MutableStateFlow<DeviceCapabilities?>(null)
-    private val aiLabStateFlow = MutableStateFlow(AiLabUiState())
+    private val groqWhisperStateFlow = MutableStateFlow(GroqWhisperLabUiState())
+    private val geminiChatStateFlow = MutableStateFlow(GeminiChatUiState())
     private val testingProvidersFlow = MutableStateFlow<Set<AiProvider>>(emptySet())
-    private var aiLabJob: Job? = null
+    private var groqLabJob: Job? = null
+    private var geminiChatJob: Job? = null
 
     private val _events = MutableSharedFlow<StudioEvent>(extraBufferCapacity = 16)
     val events: SharedFlow<StudioEvent> = _events.asSharedFlow()
@@ -163,18 +174,19 @@ class VnixViewModel(application: Application) : AndroidViewModel(application) {
     private val aiMonitoringFlow = combine(
         settingsRepository.telemetryFlow,
         settingsRepository.dailyUsageFlow,
-        testingProvidersFlow
-    ) { telemetry, dailyUsage, testing ->
-        AiMonitoringData(telemetry, dailyUsage, testing)
+        testingProvidersFlow,
+        groqWhisperStateFlow,
+        geminiChatStateFlow
+    ) { telemetry, dailyUsage, testing, groqState, geminiState ->
+        AiMonitoringData(telemetry, dailyUsage, testing, groqState, geminiState)
     }
 
     val uiState: StateFlow<VnixUiState> = combine(
         baseDataFlow,
         selectionFlow,
         capabilitiesFlow,
-        aiLabStateFlow,
         aiMonitoringFlow
-    ) { data, sel, caps, aiLab, aiMon ->
+    ) { data, sel, caps, aiMon ->
         val resolvedVideoId = sel.videoId?.takeIf { id -> data.videos.any { it.id == id } }
             ?: data.videos.firstOrNull()?.id
         val resolvedVideo = data.videos.firstOrNull { it.id == resolvedVideoId }
@@ -193,7 +205,8 @@ class VnixViewModel(application: Application) : AndroidViewModel(application) {
             activeTrack = sel.track,
             isTrackingMotion = sel.tracking,
             capabilities = caps,
-            aiLabState = aiLab,
+            groqWhisperState = aiMon.groqState,
+            geminiChatState = aiMon.geminiState,
             telemetryMap = aiMon.telemetryMap,
             dailyUsage = aiMon.dailyUsage,
             testingProviders = aiMon.testingProviders
@@ -470,11 +483,11 @@ class VnixViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
                 onResult(res)
-                emitToast(
-                    message = res.statusMessage,
-                    isError = false
-                )
-            } catch (t: Throwable) {
+                    emitToast(
+                        message = res.statusMessage,
+                        isError = res.usedPlaceholderSlots && res.errorMessage != null
+                    )
+                } catch (t: Throwable) {
                 if (t is CancellationException) throw t
                 emitToast("Erro ao transcrever áudio: ${t.message}", isError = true)
             } finally {
@@ -569,16 +582,6 @@ class VnixViewModel(application: Application) : AndroidViewModel(application) {
             } finally {
                 isTrackingFlow.value = false
             }
-        }
-    }
-
-    fun generateAiOrSampleCaptions(
-        clipDurationSec: Float,
-        onResult: (CaptionAiResult) -> Unit
-    ) {
-        viewModelScope.launch {
-            val result = captionAiGenerator.generateSampleOrAiCaptions(clipDurationSec)
-            onResult(result)
         }
     }
 
@@ -935,27 +938,6 @@ class VnixViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun setSmartAiMode(enabled: Boolean) {
-        viewModelScope.launch {
-            val current = settingsRepository.getSettings()
-            settingsRepository.updateSettings(current.copy(smartAiMode = enabled))
-            emitToast(
-                if (enabled) "Modo Inteligente ativado!"
-                else "Seleção manual de IA ativada."
-            )
-        }
-    }
-
-    fun setManualAiProvider(provider: AiProvider) {
-        viewModelScope.launch {
-            val current = settingsRepository.getSettings()
-            settingsRepository.updateSettings(
-                current.copy(aiProvider = provider, smartAiMode = false)
-            )
-            emitToast("IA definida para ${provider.label}.")
-        }
-    }
-
     fun testApiConnection(provider: AiProvider, keyOverride: String? = null) {
         if (provider in testingProvidersFlow.value) return
         viewModelScope.launch {
@@ -1009,111 +991,258 @@ class VnixViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun analyzeClipWithAi(clipId: String) {
+    /**
+     * ABA 1 — GROQ LEGENDAS: Dedicated speech-to-text transcription using Groq Whisper
+     * (`whisper-large-v3-turbo` / `whisper-large-v3`). Preserves existing captions if Groq fails.
+     */
+    fun transcribeClipInGroqLab(
+        clipId: String,
+        maxWordsPerChunk: Int,
+        languageTag: String
+    ) {
         val clip = uiState.value.clips.firstOrNull { it.id == clipId } ?: run {
-            emitToast("Selecione um clipe válido para testar na IA.", isError = true)
+            emitToast("Selecione um clipe válido para transcrever.", isError = true)
             return
         }
         val video = uiState.value.videos.firstOrNull { it.id == clip.videoId } ?: run {
             emitToast("Vídeo de origem do clipe não encontrado.", isError = true)
             return
         }
-        aiLabJob?.cancel()
-        aiLabJob = viewModelScope.launch {
+        groqLabJob?.cancel()
+        groqLabJob = viewModelScope.launch {
             val settings = settingsRepository.getSettings()
-            val telemetry = settingsRepository.telemetryFlow.first()
-            val decision = CloudAiClipAdvisor.chooseSmartProvider(settings, telemetry)
-            val primary = decision.primary
-
-            if (primary == null || settings.keyFor(primary).isBlank()) {
-                val msg = "Nenhuma chave API configurada. Adicione Groq ou Gemini na aba Config."
-                aiLabStateFlow.update {
-                    it.copy(isLoading = false, statusMessage = "", errorMessage = msg)
+            if (settings.groqApiKey.isBlank()) {
+                val msg = "Chave da Groq ausente. Adicione sua chave Groq (Whisper) na aba Config."
+                groqWhisperStateFlow.update {
+                    it.copy(isTranscribing = false, progressMessage = "", errorMessage = msg, clipId = clipId)
                 }
                 emitToast(msg, isError = true)
                 return@launch
             }
 
-            aiLabStateFlow.update {
+            groqWhisperStateFlow.update {
                 it.copy(
-                    isLoading = true,
-                    statusMessage = "${decision.reason} — lendo legendas...",
-                    errorMessage = null
+                    isTranscribing = true,
+                    progressMessage = "Extraindo áudio do clipe...",
+                    statusMessage = null,
+                    errorMessage = null,
+                    clipId = clipId
                 )
             }
 
-            val existingCaptions = repository.decodeCaptions(clip.captionsJson)
+            try {
+                val res = AudioTranscriber.transcribeClipAudio(
+                    context = getApplication(),
+                    uri = Uri.parse(video.uriString),
+                    clipStartSec = clip.startSec,
+                    clipEndSec = clip.endSec,
+                    silenceDb = settings.silenceDb,
+                    maxWordsPerChunk = maxWordsPerChunk.coerceIn(1, 8),
+                    languageTag = languageTag,
+                    groqApiKey = settings.groqApiKey,
+                    onProgress = { msg ->
+                        groqWhisperStateFlow.update { state -> state.copy(progressMessage = msg) }
+                    }
+                )
+                res.groqTelemetry?.let { tel ->
+                    settingsRepository.saveProviderTelemetry(tel)
+                    if (res.usedGroqWhisper) {
+                        settingsRepository.recordAiUsage(
+                            provider = AiProvider.GROQ,
+                            tokensUsed = 0,
+                            requestsCount = 1
+                        )
+                    }
+                }
 
-            suspend fun executeFor(provider: AiProvider): CloudAiClipAdvisor.AiAnalysisOutcome {
-                val outcome = CloudAiClipAdvisor.analyzeClipWithCloudAi(
-                    provider = provider,
-                    apiKey = settings.keyFor(provider),
+                if (!res.usedPlaceholderSlots && res.segments.isNotEmpty()) {
+                    val clipDur = (clip.endSec - clip.startSec).coerceAtLeast(0.5f)
+                    val clampedCaptions = CaptionStyleHelper.clampSegments(res.segments, clipDur)
+                    val existingStyle = clip.captionStyleJson
+                        ?.takeIf { it.isNotBlank() }
+                        ?.let { raw -> runCatching { repository.decodeCaptionStyle(raw) }.getOrNull() }
+                        ?: CaptionStyle()
+                    val enabledStyle = CaptionStyleHelper.clampStyle(
+                        existingStyle.copy(enabled = true, maxWordsPerChunk = maxWordsPerChunk.coerceIn(1, 8))
+                    )
+                    repository.saveClip(
+                        clip.copy(
+                            captionsJson = repository.encodeCaptions(clampedCaptions),
+                            captionStyleJson = repository.encodeCaptionStyle(enabledStyle)
+                        )
+                    )
+                    groqWhisperStateFlow.value = GroqWhisperLabUiState(
+                        isTranscribing = false,
+                        progressMessage = "",
+                        statusMessage = res.statusMessage,
+                        errorMessage = null,
+                        activeModel = res.modelUsed,
+                        wordsCount = res.wordsCount,
+                        segmentsCount = clampedCaptions.size,
+                        usedGroqWhisper = res.usedGroqWhisper,
+                        clipId = clip.id
+                    )
+                    emitToast(res.statusMessage)
+                } else {
+                    val errMsg = res.errorMessage ?: res.statusMessage
+                    groqWhisperStateFlow.value = GroqWhisperLabUiState(
+                        isTranscribing = false,
+                        progressMessage = "",
+                        statusMessage = null,
+                        errorMessage = errMsg,
+                        activeModel = res.modelUsed,
+                        wordsCount = res.wordsCount,
+                        segmentsCount = 0,
+                        usedGroqWhisper = res.usedGroqWhisper,
+                        clipId = clip.id
+                    )
+                    emitToast(errMsg, isError = true)
+                }
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+                val msg = t.message ?: "Erro ao transcrever com Groq Whisper."
+                groqWhisperStateFlow.update {
+                    it.copy(
+                        isTranscribing = false,
+                        progressMessage = "",
+                        errorMessage = msg,
+                        clipId = clipId
+                    )
+                }
+                emitToast(msg, isError = true)
+            }
+        }
+    }
+
+    fun updateClipCaptionsFromAiLab(clipId: String, updatedSegments: List<CaptionSegment>) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val clip = repository.getClip(clipId) ?: return@launch
+            val clipDur = (clip.endSec - clip.startSec).coerceAtLeast(0.5f)
+            val clamped = CaptionStyleHelper.clampSegments(updatedSegments, clipDur)
+            val existingStyle = repository.decodeCaptionStyle(clip.captionStyleJson)
+            repository.saveClip(
+                clip.copy(
+                    captionsJson = if (clamped.isEmpty()) null else repository.encodeCaptions(clamped),
+                    captionStyleJson = repository.encodeCaptionStyle(
+                        CaptionStyleHelper.clampStyle(existingStyle.copy(enabled = clamped.isNotEmpty() || existingStyle.enabled))
+                    )
+                )
+            )
+            emitToast("Legendas atualizadas no clipe!")
+        }
+    }
+
+    fun updateGeminiClipContext(context: GeminiClipContext) {
+        geminiChatStateFlow.update { it.copy(context = context) }
+    }
+
+    fun clearGeminiChat() {
+        geminiChatJob?.cancel()
+        geminiChatStateFlow.update {
+            it.copy(
+                isSending = false,
+                statusMessage = "",
+                errorMessage = null,
+                messages = emptyList()
+            )
+        }
+        emitToast("Conversa com o Gemini limpa.")
+    }
+
+    /**
+     * ABA 2 — GEMINI ASSISTENTE: Conversational assistant grounded strictly in the clip's
+     * real transcription/captions, duration, and user-provided context.
+     */
+    fun sendGeminiChatMessage(clipId: String?, prompt: String) {
+        val cleanPrompt = prompt.trim()
+        if (cleanPrompt.isBlank()) return
+
+        val clip = clipId?.let { id -> uiState.value.clips.firstOrNull { it.id == id } }
+            ?: uiState.value.activeClip
+        val video = clip?.let { c -> uiState.value.videos.firstOrNull { it.id == c.videoId } }
+            ?: uiState.value.activeVideo
+
+        geminiChatJob?.cancel()
+        geminiChatJob = viewModelScope.launch {
+            val settings = settingsRepository.getSettings()
+            if (settings.geminiApiKey.isBlank()) {
+                val msg = "Chave do Google Gemini ausente. Configure na aba Config."
+                geminiChatStateFlow.update {
+                    it.copy(isSending = false, errorMessage = msg)
+                }
+                emitToast(msg, isError = true)
+                return@launch
+            }
+
+            val existingHistory = if (geminiChatStateFlow.value.clipId == clip?.id) {
+                geminiChatStateFlow.value.messages
+            } else {
+                emptyList()
+            }
+            val userMsg = GeminiChatMessage(
+                id = "u_${UUID.randomUUID().toString().take(8)}",
+                role = "user",
+                text = cleanPrompt
+            )
+            geminiChatStateFlow.update {
+                it.copy(
+                    isSending = true,
+                    statusMessage = "Consultando Google Gemini...",
+                    errorMessage = null,
+                    clipId = clip?.id,
+                    messages = existingHistory + userMsg
+                )
+            }
+
+            val clipCaptions = clip?.let { repository.decodeCaptions(it.captionsJson) }.orEmpty()
+            val curContext = geminiChatStateFlow.value.context
+
+            try {
+                val outcome = CloudAiClipAdvisor.chatWithGemini(
+                    apiKey = settings.geminiApiKey,
                     video = video,
                     clip = clip,
-                    clipCaptions = existingCaptions,
-                    onProgress = { msg ->
-                        aiLabStateFlow.update { state -> state.copy(statusMessage = msg) }
+                    clipCaptions = clipCaptions,
+                    context = curContext,
+                    chatHistory = existingHistory,
+                    userPrompt = cleanPrompt,
+                    onProgress = { status ->
+                        geminiChatStateFlow.update { st -> st.copy(statusMessage = status) }
                     }
                 )
                 settingsRepository.saveProviderTelemetry(outcome.telemetry)
                 settingsRepository.recordAiUsage(
-                    provider = provider,
+                    provider = AiProvider.GEMINI,
                     tokensUsed = outcome.tokensUsed,
                     requestsCount = 1
                 )
-                return outcome
-            }
 
-            try {
-                val outcome = executeFor(primary)
-                aiLabStateFlow.value = AiLabUiState(
-                    isLoading = false,
-                    statusMessage = "Concluído!",
-                    errorMessage = null,
-                    result = outcome.result
+                val modelMsg = GeminiChatMessage(
+                    id = "m_${UUID.randomUUID().toString().take(8)}",
+                    role = "model",
+                    text = outcome.replyText,
+                    modelUsed = outcome.modelUsed,
+                    tokensUsed = outcome.tokensUsed.takeIf { it > 0 },
+                    latencyMs = outcome.latencyMs,
+                    suggestedTitles = outcome.suggestedTitles
                 )
-                emitToast("Nota de viralização: ${outcome.result.viralScore}/100!")
+                geminiChatStateFlow.update { st ->
+                    st.copy(
+                        isSending = false,
+                        statusMessage = "",
+                        errorMessage = null,
+                        messages = st.messages + modelMsg
+                    )
+                }
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
                 if (t is CloudAiClipAdvisor.AiAnalysisException) {
                     settingsRepository.saveProviderTelemetry(t.telemetry)
                 }
-
-                val fallback = decision.fallback
-                if (settings.smartAiMode && fallback != null && settings.keyFor(fallback).isNotBlank()) {
-                    aiLabStateFlow.update {
-                        it.copy(
-                            statusMessage = "${primary.label} indisponível/limite. Modo Inteligente alternando para ${fallback.label}..."
-                        )
-                    }
-                    try {
-                        val fbOutcome = executeFor(fallback)
-                        aiLabStateFlow.value = AiLabUiState(
-                            isLoading = false,
-                            statusMessage = "Concluído via ${fallback.label}!",
-                            errorMessage = null,
-                            result = fbOutcome.result
-                        )
-                        emitToast("Alternado para ${fallback.label} • Nota ${fbOutcome.result.viralScore}/100!")
-                        return@launch
-                    } catch (fbErr: Throwable) {
-                        if (fbErr is CancellationException) throw fbErr
-                        if (fbErr is CloudAiClipAdvisor.AiAnalysisException) {
-                            settingsRepository.saveProviderTelemetry(fbErr.telemetry)
-                        }
-                        val combinedMsg = "${primary.label}: ${t.message} | ${fallback.label}: ${fbErr.message}"
-                        aiLabStateFlow.update {
-                            it.copy(isLoading = false, statusMessage = "", errorMessage = combinedMsg)
-                        }
-                        emitToast(fbErr.message ?: "Falha nas APIs configuradas.", isError = true)
-                        return@launch
-                    }
-                }
-
-                val msg = t.message ?: "Falha ao consultar a API de IA."
-                aiLabStateFlow.update {
-                    it.copy(
-                        isLoading = false,
+                val msg = t.message ?: "Erro ao conversar com o Google Gemini."
+                geminiChatStateFlow.update { st ->
+                    st.copy(
+                        isSending = false,
                         statusMessage = "",
                         errorMessage = msg
                     )
@@ -1129,12 +1258,6 @@ class VnixViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             val existing = repository.getClip(clipId) ?: return@launch
             repository.saveClip(existing.copy(title = cleanTitle))
-            aiLabStateFlow.update { cur ->
-                val res = cur.result
-                if (res != null && res.clipId == clipId) {
-                    cur.copy(result = res.copy(clipTitle = cleanTitle))
-                } else cur
-            }
             emitToast("Título \"$cleanTitle\" aplicado no clipe!")
         }
     }
@@ -1204,6 +1327,8 @@ class VnixViewModel(application: Application) : AndroidViewModel(application) {
     private data class AiMonitoringData(
         val telemetryMap: Map<AiProvider, ProviderTelemetry>,
         val dailyUsage: List<DailyAiUsage>,
-        val testingProviders: Set<AiProvider>
+        val testingProviders: Set<AiProvider>,
+        val groqState: GroqWhisperLabUiState,
+        val geminiState: GeminiChatUiState
     )
 }

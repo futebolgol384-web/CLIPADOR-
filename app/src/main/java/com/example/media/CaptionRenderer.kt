@@ -40,14 +40,18 @@ object CaptionRenderer {
         style: CaptionStyle
     ): ActiveCaptionState? {
         if (!style.enabled || segments.isEmpty() || timeRelSec < 0f) return null
+        val offsetSec = style.syncOffsetMs.coerceIn(-1000, 1000) / 1000f
+        val evalSec = timeRelSec - offsetSec
+        if (evalSec < 0f) return null
+
         val exactIdx = segments.indexOfLast { seg ->
-            seg.text.isNotBlank() && timeRelSec >= seg.startSec && timeRelSec < seg.endSec
+            seg.text.isNotBlank() && evalSec >= seg.startSec && evalSec < seg.endSec
         }
         val idx = if (exactIdx >= 0) {
             exactIdx
         } else {
             segments.indexOfLast { seg ->
-                seg.text.isNotBlank() && timeRelSec >= seg.startSec && timeRelSec <= seg.endSec
+                seg.text.isNotBlank() && evalSec >= seg.startSec && evalSec <= seg.endSec
             }
         }
         if (idx < 0) return null
@@ -58,19 +62,26 @@ object CaptionRenderer {
 
         val activeWordIdx = if (style.karaokeHighlight && words.size > 1) {
             if (seg.wordTimings.size == words.size) {
-                val matched = seg.wordTimings.indexOfLast { wt ->
-                    timeRelSec >= wt.startSec - 0.02f
-                }
-                when {
-                    matched >= 0 -> matched.coerceIn(0, words.lastIndex)
-                    else -> 0
+                val firstStart = seg.wordTimings.first().startSec
+                val lastEnd = seg.wordTimings.last().endSec
+                if (evalSec < firstStart - 0.005f) {
+                    -1
+                } else {
+                    val matched = seg.wordTimings.indexOfLast { wt ->
+                        evalSec >= wt.startSec - 0.005f
+                    }
+                    when {
+                        matched == words.lastIndex && evalSec > lastEnd + 0.12f -> -1
+                        matched >= 0 -> matched.coerceIn(0, words.lastIndex)
+                        else -> -1
+                    }
                 }
             } else {
                 val weights = FloatArray(words.size) { i ->
                     (words[i].count { it.isLetterOrDigit() }.coerceIn(2, 16) + 2).toFloat()
                 }
                 val totalW = weights.sum().coerceAtLeast(1f)
-                val targetW = ((timeRelSec - seg.startSec) / seg.durationSec).coerceIn(0f, 0.9999f) * totalW
+                val targetW = ((evalSec - seg.startSec) / seg.durationSec).coerceIn(0f, 0.9999f) * totalW
                 var acc = 0f
                 var found = words.lastIndex
                 for (i in words.indices) {
@@ -107,12 +118,13 @@ object CaptionRenderer {
 
         // When paused for editing/positioning, display the nearest non-empty caption so
         // moving captions vertically or toggling presets never makes the caption vanish at gaps.
+        val evalSec = (timeRelSec - style.syncOffsetMs.coerceIn(-1000, 1000) / 1000f).coerceAtLeast(0f)
         val nonEmpty = segments.withIndex().filter { it.value.text.trim().isNotEmpty() }
         if (nonEmpty.isEmpty()) return null
         val nearest = nonEmpty.minByOrNull { (_, seg) ->
             when {
-                timeRelSec < seg.startSec -> seg.startSec - timeRelSec
-                timeRelSec > seg.endSec -> timeRelSec - seg.endSec
+                evalSec < seg.startSec -> seg.startSec - evalSec
+                evalSec > seg.endSec -> evalSec - seg.endSec
                 else -> 0f
             }
         } ?: nonEmpty.first()

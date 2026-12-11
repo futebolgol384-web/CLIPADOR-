@@ -1,6 +1,7 @@
 package com.example
 
 import com.example.data.ClipEntity
+import com.example.data.VideoEntity
 import com.example.engine.CaptionTools
 import com.example.engine.CloudAiClipAdvisor
 import com.example.engine.MotionTracker
@@ -8,14 +9,15 @@ import com.example.engine.SignalAnalyzer
 import com.example.media.CaptionRenderer
 import com.example.media.MediaProbe
 import com.example.model.AiConnectionStatus
-import com.example.model.AiProvider
 import com.example.model.AnalysisFocusMode
 import com.example.model.CaptionFontOption
 import com.example.model.CaptionPreset
 import com.example.model.CaptionSegment
 import com.example.model.CaptionStyle
 import com.example.model.CaptionStyleHelper
-import com.example.model.ProviderTelemetry
+import com.example.model.CaptionWordTiming
+import com.example.model.GeminiChatMessage
+import com.example.model.GeminiClipContext
 import com.example.model.SceneEvent
 import com.example.model.SilenceInterval
 import com.example.model.SplitLayout
@@ -26,6 +28,7 @@ import com.example.model.VideoResolution
 import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlin.math.abs
@@ -685,7 +688,48 @@ class VnixEngineUnitTest {
     }
 
     @Test
-    fun cloudAiAdvisor_parsesBestTitleHashtagsViralityScoreAndModels() {
+    fun cloudAiSeparation_whisperModelsAndGeminiConversationContext() {
+        val modelsPayload = """
+            {
+              "data": [
+                {"id": "llama-3.1-8b-instant"},
+                {"id": "whisper-large-v3"},
+                {"id": "playai-tts"},
+                {"id": "whisper-large-v3-turbo"}
+              ]
+            }
+        """.trimIndent()
+        val chosenWhisper = CloudAiClipAdvisor.pickPreferredGroqWhisperModelsFromJson(modelsPayload)
+        assertEquals(listOf("whisper-large-v3-turbo", "whisper-large-v3"), chosenWhisper)
+
+        val geminiModelsPayload = """
+            {
+              "models": [
+                {"name": "models/text-embedding-004", "supportedGenerationMethods": ["embedContent"]},
+                {"name": "models/gemini-2.5-flash", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-3.5-flash-lite", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-2.5-flash-preview-tts", "supportedGenerationMethods": ["generateContent"]}
+              ]
+            }
+        """.trimIndent()
+        val chosenGemini = CloudAiClipAdvisor.pickGeminiModelsFromJson(geminiModelsPayload)
+        assertEquals(listOf("gemini-3.5-flash-lite", "gemini-2.5-flash"), chosenGemini.take(2))
+        assertFalse(chosenGemini.any { it.contains("embedding") || it.contains("tts") })
+
+        val video = VideoEntity(
+            id = "vid_1",
+            name = "live_domingo.mp4",
+            uriString = "file:///tmp/live.mp4",
+            source = "local",
+            width = 1920,
+            height = 1080,
+            rotation = 0,
+            fps = 30f,
+            durationSec = 180f,
+            sizeBytes = 1024L,
+            hasAudio = true,
+            thumbPath = null
+        )
         val clip = ClipEntity(
             id = "clip_1",
             videoId = "vid_1",
@@ -694,68 +738,60 @@ class VnixEngineUnitTest {
             startSec = 10f,
             endSec = 25f
         )
-        val fencedEditorialJson = """
-            ```json
-            {
-              "viralScore": 89,
-              "verdictSummary": "Reação forte logo no início e boa clareza de fala.",
-              "improvementTips": ["Corte 0.5s antes do grito", "Use legenda amarela grande"],
-              "bestTitle": "ELE NÃO ESPERAVA ISSO NO FINAL!",
-              "suggestedTitles": ["JOGADA INSANA NO FINAL", "REAÇÃO ABSURDA"],
-              "suggestedPostCaption": "O final surpreendeu todo mundo!",
-              "hashtags": ["shorts", "#gameplay", "viral clip"]
-            }
-            ```
-        """.trimIndent()
-
-        val review = CloudAiClipAdvisor.parseEditorialReviewJson(
-            rawJson = fencedEditorialJson,
-            clip = clip,
-            providerLabel = "Gemini • gemini-3.5-flash-lite",
-            usedCaptionsCount = 5
+        val captions = listOf(
+            CaptionSegment("c1", 1.2f, 3.0f, "Mano do céu que jogada!"),
+            CaptionSegment("c2", 3.1f, 5.2f, "Não acredito que funcionou.")
         )
-        assertEquals(89, review.viralScore)
-        assertEquals("ELE NÃO ESPERAVA ISSO NO FINAL!", review.bestTitle)
-        assertEquals("ELE NÃO ESPERAVA ISSO NO FINAL!", review.suggestedTitles.first())
-        assertEquals(3, review.suggestedTitles.size)
-        assertEquals(5, review.usedCaptionsCount)
-        assertTrue(review.hashtags.contains("#shorts"))
-        assertTrue(review.hashtags.contains("#gameplay"))
-        assertTrue(review.hashtags.contains("#viralclip"))
-
-        val modelsPayload = """
-            {
-              "data": [
-                {"id": "whisper-large-v3-turbo"},
-                {"id": "playai-tts"},
-                {"id": "llama-3.1-8b-instant"},
-                {"id": "openai/gpt-oss-120b"},
-                {"id": "meta-llama/llama-guard-4-12b"}
-              ]
-            }
-        """.trimIndent()
-        val chosenModels = CloudAiClipAdvisor.pickPreferredGroqChatModelsFromJson(modelsPayload)
-        assertEquals(listOf("openai/gpt-oss-120b", "llama-3.1-8b-instant"), chosenModels)
-
-        val thinkingJson = """
-            <think>analyzing moment</think>
-            Aqui está a análise:
-            {"viralScore": 78, "verdictSummary": "Bom gancho.", "improvementTips": ["Dica 1"], "bestTitle": "Título Top", "suggestedTitles": ["Opção 2"], "suggestedPostCaption": "Confira!", "hashtags": ["shorts"]}
-        """.trimIndent()
-        val cleaned = CloudAiClipAdvisor.stripMarkdownCodeFences(thinkingJson)
-        assertTrue(cleaned.startsWith("{") && cleaned.endsWith("}"))
-        val parsedThink = CloudAiClipAdvisor.parseEditorialReviewJson(
-            rawJson = thinkingJson,
-            clip = clip,
-            providerLabel = "Groq • qwen/qwen3-32b",
-            usedCaptionsCount = 2
+        val context = GeminiClipContext(
+            streamerName = "ElGato",
+            contentType = "Humor",
+            extraContext = "Rindo após erro no final da partida"
         )
-        assertEquals(78, parsedThink.viralScore)
-        assertEquals("Título Top", parsedThink.bestTitle)
+        val sysText = CloudAiClipAdvisor.buildGeminiSystemContextText(video, clip, captions, context)
+        assertTrue(sysText.contains("NÃO recebeu nem assistiu aos frames ou imagens do vídeo"))
+        assertTrue(sysText.contains("ElGato"))
+        assertTrue(sysText.contains("Humor"))
+        assertTrue(sysText.contains("Mano do céu que jogada!"))
+
+        val emptySysText = CloudAiClipAdvisor.buildGeminiSystemContextText(video, clip, emptyList(), GeminiClipContext())
+        assertTrue(emptySysText.contains("Ainda não há legendas transcritas neste clipe"))
+
+        val history = listOf(
+            GeminiChatMessage("u1", "user", "Crie 3 títulos para YouTube Shorts"),
+            GeminiChatMessage("m1", "model", "1. \"JOGADA ABSURDA DO ELGATO!\"")
+        )
+        val bodyJson = CloudAiClipAdvisor.buildGeminiConversationBody(
+            video = video,
+            clip = clip,
+            clipCaptions = captions,
+            context = context,
+            chatHistory = history,
+            userPrompt = "Deixe mais engraçado",
+            includeSystemInstruction = true
+        )
+        assertTrue(bodyJson.contains("systemInstruction"))
+        assertTrue(bodyJson.contains("Deixe mais engraçado"))
+        assertTrue(bodyJson.contains("JOGADA ABSURDA DO ELGATO!"))
+
+        val reply = """
+            Aqui estão opções ligadas ao clipe:
+            1. "ELE ACHOU QUE TINHA PERDIDO E DEU CERTO!"
+            2. "A REAÇÃO DO ELGATO NO FINAL FOI INSANA"
+            3. https://example.com/ignorar
+            #shorts #elgato
+        """.trimIndent()
+        val titles = CloudAiClipAdvisor.extractSuggestedTitlesFromReply(reply)
+        assertEquals(
+            listOf(
+                "ELE ACHOU QUE TINHA PERDIDO E DEU CERTO!",
+                "A REAÇÃO DO ELGATO NO FINAL FOI INSANA"
+            ),
+            titles
+        )
     }
 
     @Test
-    fun cloudAiTelemetry_parsesRealUsageHeadersAndSmartRouting() {
+    fun cloudAiTelemetry_parsesRealUsageHeadersAndRateLimits() {
         val groqBody = """
             {"usage":{"prompt_tokens":412,"completion_tokens":138,"total_tokens":550}}
         """.trimIndent()
@@ -785,8 +821,8 @@ class VnixEngineUnitTest {
             status = AiConnectionStatus.CONNECTED,
             nowMs = 1000L,
             latencyMs = 240L,
-            activeModel = "llama-3.3-70b-versatile",
-            availableModelsCount = 5,
+            activeModel = "whisper-large-v3-turbo",
+            availableModelsCount = 2,
             lastError = null,
             httpCode = 200
         )
@@ -797,42 +833,6 @@ class VnixEngineUnitTest {
         assertEquals(11450, groqTel.remainingTokens)
         assertEquals("2h 14m", CloudAiClipAdvisor.formatRateLimitResetPt(groqTel.resetRequestsRaw))
         assertEquals("5s", CloudAiClipAdvisor.formatRateLimitResetPt(groqTel.resetTokensRaw))
-
-        val bothConfigured = StudioSettings(
-            smartAiMode = true,
-            aiProvider = AiProvider.GEMINI,
-            groqApiKey = "gsk_test",
-            geminiApiKey = "AIza_test"
-        )
-        val geminiTel = ProviderTelemetry(
-            providerId = AiProvider.GEMINI.id,
-            status = AiConnectionStatus.CONNECTED
-        )
-
-        // Healthy Groq + Gemini -> Smart Mode prioritizes Groq (with Gemini fallback)
-        val pickHealthy = CloudAiClipAdvisor.chooseSmartProvider(
-            settings = bothConfigured,
-            telemetryMap = mapOf(AiProvider.GROQ to groqTel, AiProvider.GEMINI to geminiTel)
-        )
-        assertEquals(AiProvider.GROQ, pickHealthy.primary)
-        assertEquals(AiProvider.GEMINI, pickHealthy.fallback)
-
-        // Rate-limited Groq -> Smart Mode auto-switches to Gemini
-        val groqExhausted = groqTel.copy(status = AiConnectionStatus.RATE_LIMITED, remainingRequests = 0)
-        val pickFallback = CloudAiClipAdvisor.chooseSmartProvider(
-            settings = bothConfigured,
-            telemetryMap = mapOf(AiProvider.GROQ to groqExhausted, AiProvider.GEMINI to geminiTel)
-        )
-        assertEquals(AiProvider.GEMINI, pickFallback.primary)
-
-        // Manual mode respects aiProvider = GEMINI directly
-        val manualGemini = bothConfigured.copy(smartAiMode = false, aiProvider = AiProvider.GEMINI)
-        val pickManual = CloudAiClipAdvisor.chooseSmartProvider(
-            settings = manualGemini,
-            telemetryMap = mapOf(AiProvider.GROQ to groqTel, AiProvider.GEMINI to geminiTel)
-        )
-        assertEquals(AiProvider.GEMINI, pickManual.primary)
-        assertEquals(null, pickManual.fallback)
     }
 
     @Test
@@ -965,13 +965,83 @@ class VnixEngineUnitTest {
         assertEquals("Ele comprou a Anthropic!", segs[0].text)
         assertEquals("E o mercado parou.", segs[1].text)
         assertEquals(4, segs[0].wordTimings.size)
-        assertTrue(segs[0].startSec in 0.94f..1.00f)
-        assertTrue(segs[1].startSec in 2.54f..2.60f)
+        assertEquals(1.00f, segs[0].startSec, 0.005f)
+        assertEquals(2.60f, segs[1].startSec, 0.005f)
 
         val style = CaptionPreset.VIRAL_NEON.style.copy(enabled = true, karaokeHighlight = true)
         val atAnthropic = CaptionRenderer.resolveActiveState(segs, 1.70f, style)
         assertEquals(3, atAnthropic?.activeWordIndex)
         val atMercado = CaptionRenderer.resolveActiveState(segs, 2.90f, style)
         assertEquals(2, atMercado?.activeWordIndex)
+    }
+
+    @Test
+    fun captionSyncOffset_karaokeBoundaries_andWhisperHallucinationFilter() {
+        val clampedHigh = CaptionStyleHelper.clampStyle(CaptionStyle(syncOffsetMs = 2400))
+        val clampedLow = CaptionStyleHelper.clampStyle(CaptionStyle(syncOffsetMs = -2400))
+        assertEquals(1000, clampedHigh.syncOffsetMs)
+        assertEquals(-1000, clampedLow.syncOffsetMs)
+
+        val segs = listOf(
+            CaptionSegment(
+                id = "w1",
+                startSec = 1.00f,
+                endSec = 2.20f,
+                text = "Olha isso agora",
+                wordTimings = listOf(
+                    CaptionWordTiming("Olha", 1.20f, 1.45f),
+                    CaptionWordTiming("isso", 1.50f, 1.75f),
+                    CaptionWordTiming("agora", 1.80f, 2.05f)
+                )
+            )
+        )
+        val baseStyle = CaptionPreset.VIRAL_NEON.style.copy(enabled = true, karaokeHighlight = true, syncOffsetMs = 0)
+
+        // Before first word starts -> activeWordIndex must be -1 (not stuck on word 0)
+        val beforeFirstWord = CaptionRenderer.resolveActiveState(segs, 1.05f, baseStyle)
+        assertEquals(-1, beforeFirstWord?.activeWordIndex)
+        // During second word
+        val onSecondWord = CaptionRenderer.resolveActiveState(segs, 1.60f, baseStyle)
+        assertEquals(1, onSecondWord?.activeWordIndex)
+        // After last word end + 0.12s -> -1
+        val afterLastWord = CaptionRenderer.resolveActiveState(segs, 2.19f, baseStyle)
+        assertEquals(-1, afterLastWord?.activeWordIndex)
+
+        // Positive syncOffsetMs (+300 ms) shifts caption appearance 0.30s later -> [1.30, 2.50)
+        val delayedStyle = baseStyle.copy(syncOffsetMs = 300)
+        assertNull(CaptionRenderer.resolveActiveState(segs, 1.15f, delayedStyle))
+        val activeDelayed = CaptionRenderer.resolveActiveState(segs, 2.35f, delayedStyle)
+        assertEquals("w1", activeDelayed?.segment?.id)
+
+        // Negative syncOffsetMs (-300 ms) shifts caption appearance 0.30s earlier -> [0.70, 1.90)
+        val earlierStyle = baseStyle.copy(syncOffsetMs = -300)
+        val activeEarlier = CaptionRenderer.resolveActiveState(segs, 0.80f, earlierStyle)
+        assertEquals("w1", activeEarlier?.segment?.id)
+        assertNull(CaptionRenderer.resolveActiveState(segs, 2.00f, earlierStyle))
+
+        // Silence hallucination & consecutive duplicate word collapse in Whisper JSON
+        val noisyWhisper = """
+            {
+              "segments": [
+                {"start": 0.0, "end": 1.2, "text": "Legendas pela comunidade Amara.org", "no_speech_prob": 0.92, "avg_logprob": -1.3},
+                {"start": 2.0, "end": 3.1, "text": "Salve galera!", "no_speech_prob": 0.05, "avg_logprob": -0.2}
+              ],
+              "words": [
+                {"word": "Legendas", "start": 0.10, "end": 0.40},
+                {"word": "pela", "start": 0.42, "end": 0.65},
+                {"word": "Salve", "start": 2.00, "end": 2.25},
+                {"word": "Salve", "start": 2.04, "end": 2.26},
+                {"word": "galera!", "start": 2.45, "end": 2.95}
+              ]
+            }
+        """.trimIndent()
+        val (cleanSegs, _) = CloudAiClipAdvisor.parseGroqWhisperVerboseJson(
+            rawJson = noisyWhisper,
+            clipDurationSec = 4.0f,
+            maxWordsPerChunk = 4
+        )
+        assertEquals(1, cleanSegs.size)
+        assertEquals("Salve galera!", cleanSegs[0].text)
+        assertEquals(2.00f, cleanSegs[0].startSec, 0.005f)
     }
 }

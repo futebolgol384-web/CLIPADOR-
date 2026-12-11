@@ -319,17 +319,27 @@ fun VnixStudioApp(viewModel: VnixViewModel) {
                                     uiState = uiState,
                                     onSelectVideo = { vidId -> viewModel.selectVideo(vidId) },
                                     onSelectClip = { clipId -> viewModel.selectClip(clipId) },
-                                    onAnalyzeClipWithAi = { clipId ->
-                                        viewModel.analyzeClipWithAi(clipId)
+                                    onTranscribeWithGroq = { clipId, maxWords, lang ->
+                                        viewModel.transcribeClipInGroqLab(clipId, maxWords, lang)
                                     },
-                                    onApplyTitleToClip = { clipId, title ->
-                                        viewModel.applyAiTitleToClip(clipId, title)
+                                    onUpdateClipCaptions = { clipId, segments ->
+                                        viewModel.updateClipCaptionsFromAiLab(clipId, segments)
                                     },
                                     onOpenClipInEditor = { clipId ->
                                         viewModel.selectClip(clipId)
                                         navigateToTab(EditorRoute)
                                     },
-                                    onCopyHashtagsFeedback = { msg -> viewModel.emitToast(msg) },
+                                    onUpdateGeminiContext = { ctx ->
+                                        viewModel.updateGeminiClipContext(ctx)
+                                    },
+                                    onSendGeminiMessage = { clipId, prompt ->
+                                        viewModel.sendGeminiChatMessage(clipId, prompt)
+                                    },
+                                    onClearGeminiChat = { viewModel.clearGeminiChat() },
+                                    onApplyTitleToClip = { clipId, title ->
+                                        viewModel.applyAiTitleToClip(clipId, title)
+                                    },
+                                    onCopyFeedback = { msg -> viewModel.emitToast(msg) },
                                     onGoToAnalysis = { navigateToTab(AnalysisRoute) },
                                     onGoToImport = { navigateToTab(ImportRoute) },
                                     onOpenSettings = { navigateToTab(SettingsRoute) }
@@ -350,9 +360,6 @@ fun VnixStudioApp(viewModel: VnixViewModel) {
                                     },
                                     onAutoSyncScript = { vidId, s, e, txt, maxW, cb ->
                                         viewModel.autoSyncCaptionScript(vidId, s, e, txt, maxW, cb)
-                                    },
-                                    onGenerateAiOrSampleCaptions = { dur, cb ->
-                                        viewModel.generateAiOrSampleCaptions(dur, cb)
                                     },
                                     onRealignCaptions = { vidId, s, e, caps, cb ->
                                         viewModel.realignCaptionsToAudio(vidId, s, e, caps, cb)
@@ -398,8 +405,6 @@ fun VnixStudioApp(viewModel: VnixViewModel) {
                                     onSaveApiKey = { provider, key -> viewModel.saveApiKey(provider, key) },
                                     onRemoveApiKey = { provider -> viewModel.clearAiKey(provider) },
                                     onTestConnection = { provider, draft -> viewModel.testApiConnection(provider, draft) },
-                                    onSetSmartAiMode = { enabled -> viewModel.setSmartAiMode(enabled) },
-                                    onSetManualAiProvider = { provider -> viewModel.setManualAiProvider(provider) },
                                     onClearUsageHistory = { viewModel.clearAiUsageHistory() },
                                     onUpdateSettings = { s -> viewModel.updateSettings(s) },
                                     onCleanupCache = { viewModel.cleanupTempCache() }

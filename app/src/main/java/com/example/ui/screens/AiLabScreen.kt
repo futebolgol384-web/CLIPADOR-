@@ -17,14 +17,19 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AutoAwesome
-import androidx.compose.material.icons.filled.Bolt
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentCut
+import androidx.compose.material.icons.filled.DeleteSweep
+import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -33,18 +38,26 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExposedDropdownMenuBox
 import androidx.compose.material3.ExposedDropdownMenuDefaults
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.MenuAnchorType
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.PrimaryTabRow
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -55,9 +68,14 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.data.ClipEntity
+import com.example.data.VideoEntity
 import com.example.model.AiConnectionStatus
 import com.example.model.AiProvider
 import com.example.model.CaptionSegment
+import com.example.model.CaptionStyle
+import com.example.model.GeminiChatMessage
+import com.example.model.GeminiClipContext
 import com.example.ui.VnixUiState
 import com.example.ui.components.MetricChip
 import com.example.ui.components.formatDurationSec
@@ -75,21 +93,42 @@ import kotlinx.serialization.json.Json
 
 private val aiScreenJson = Json { ignoreUnknownKeys = true }
 
+private val WHISPER_LANGUAGE_OPTIONS = listOf(
+    "pt-BR" to "Português (BR)",
+    "en-US" to "English",
+    "es-ES" to "Español"
+)
+
+private val CONTENT_TYPE_OPTIONS = listOf(
+    "Humor",
+    "Gameplay",
+    "React",
+    "Podcast",
+    "Polêmica",
+    "Outro"
+)
+
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun AiLabScreen(
     uiState: VnixUiState,
     onSelectVideo: (String) -> Unit,
     onSelectClip: (String) -> Unit,
-    onAnalyzeClipWithAi: (clipId: String) -> Unit,
-    onApplyTitleToClip: (clipId: String, title: String) -> Unit,
+    onTranscribeWithGroq: (clipId: String, maxWordsPerChunk: Int, languageTag: String) -> Unit,
+    onUpdateClipCaptions: (clipId: String, segments: List<CaptionSegment>) -> Unit,
     onOpenClipInEditor: (clipId: String) -> Unit,
-    onCopyHashtagsFeedback: (String) -> Unit,
+    onUpdateGeminiContext: (GeminiClipContext) -> Unit,
+    onSendGeminiMessage: (clipId: String?, prompt: String) -> Unit,
+    onClearGeminiChat: () -> Unit,
+    onApplyTitleToClip: (clipId: String, title: String) -> Unit,
+    onCopyFeedback: (String) -> Unit,
     onGoToAnalysis: () -> Unit,
     onGoToImport: () -> Unit,
     onOpenSettings: () -> Unit
 ) {
     val clipboard = LocalClipboardManager.current
+    var selectedTab by rememberSaveable { mutableIntStateOf(0) }
+
     val activeVideo = uiState.activeVideo
     val videoClips = remember(uiState.clips, activeVideo?.id) {
         if (activeVideo == null) emptyList()
@@ -105,22 +144,561 @@ fun AiLabScreen(
             .getOrDefault(emptyList())
             .filter { it.text.isNotBlank() }
     }
+    val clipCaptionStyle = remember(selectedClip?.captionStyleJson) {
+        val raw = selectedClip?.captionStyleJson
+        if (raw.isNullOrBlank()) CaptionStyle()
+        else runCatching { aiScreenJson.decodeFromString<CaptionStyle>(raw) }.getOrDefault(CaptionStyle())
+    }
 
+    Column(modifier = Modifier.fillMaxSize()) {
+        // Independent 2-tab switch: ABA 1 — GROQ LEGENDAS | ABA 2 — GEMINI ASSISTENTE
+        Surface(
+            color = VnixCard,
+            tonalElevation = 0.dp
+        ) {
+            PrimaryTabRow(
+                selectedTabIndex = selectedTab,
+                containerColor = VnixCard,
+                contentColor = VnixCyan
+            ) {
+                Tab(
+                    selected = selectedTab == 0,
+                    onClick = { selectedTab = 0 },
+                    text = {
+                        Text(
+                            text = "GROQ LEGENDAS",
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            fontWeight = if (selectedTab == 0) FontWeight.Bold else FontWeight.Medium
+                        )
+                    },
+                    icon = {
+                        Icon(
+                            imageVector = Icons.Filled.RecordVoiceOver,
+                            contentDescription = "Aba Groq Legendas",
+                            modifier = Modifier.size(18.dp)
+                        )
+                    },
+                    modifier = Modifier.testTag("ai_tab_groq")
+                )
+                Tab(
+                    selected = selectedTab == 1,
+                    onClick = { selectedTab = 1 },
+                    text = {
+                        Text(
+                            text = "GEMINI ASSISTENTE",
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            fontWeight = if (selectedTab == 1) FontWeight.Bold else FontWeight.Medium
+                        )
+                    },
+                    icon = {
+                        Icon(
+                            imageVector = Icons.Filled.AutoAwesome,
+                            contentDescription = "Aba Gemini Assistente",
+                            modifier = Modifier.size(18.dp)
+                        )
+                    },
+                    modifier = Modifier.testTag("ai_tab_gemini")
+                )
+            }
+        }
+        HorizontalDivider(color = VnixBorder)
+
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(16.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            // Shared Video & Clip Context Selector
+            item(key = "shared_clip_selector") {
+                ClipTargetSelectorCard(
+                    videos = uiState.videos,
+                    activeVideo = activeVideo,
+                    videoClips = videoClips,
+                    selectedClip = selectedClip,
+                    captionsCount = clipCaptions.size,
+                    onSelectVideo = onSelectVideo,
+                    onSelectClip = onSelectClip,
+                    onGoToImport = onGoToImport,
+                    onGoToAnalysis = onGoToAnalysis
+                )
+            }
+
+            if (selectedTab == 0) {
+                item(key = "groq_whisper_panel") {
+                    GroqLegendasSection(
+                        uiState = uiState,
+                        selectedClip = selectedClip,
+                        clipCaptions = clipCaptions,
+                        defaultMaxWords = clipCaptionStyle.maxWordsPerChunk,
+                        onTranscribeWithGroq = onTranscribeWithGroq,
+                        onUpdateClipCaptions = onUpdateClipCaptions,
+                        onOpenClipInEditor = onOpenClipInEditor,
+                        onCopyTranscript = { text ->
+                            clipboard.setText(AnnotatedString(text))
+                            onCopyFeedback("Transcrição completa copiada!")
+                        },
+                        onOpenSettings = onOpenSettings
+                    )
+                }
+            } else {
+                item(key = "gemini_assistant_header") {
+                    GeminiAssistantHeaderAndContextSection(
+                        uiState = uiState,
+                        selectedClip = selectedClip,
+                        clipCaptions = clipCaptions,
+                        onSwitchToGroqTab = { selectedTab = 0 },
+                        onUpdateGeminiContext = onUpdateGeminiContext,
+                        onSendGeminiMessage = onSendGeminiMessage,
+                        onOpenSettings = onOpenSettings
+                    )
+                }
+
+                item(key = "gemini_chat_card") {
+                    GeminiConversationSection(
+                        uiState = uiState,
+                        selectedClip = selectedClip,
+                        onSendGeminiMessage = onSendGeminiMessage,
+                        onClearGeminiChat = onClearGeminiChat,
+                        onApplyTitleToClip = onApplyTitleToClip,
+                        onCopyText = { msgText ->
+                            clipboard.setText(AnnotatedString(msgText))
+                            onCopyFeedback("Resposta do Gemini copiada!")
+                        },
+                        onOpenSettings = onOpenSettings
+                    )
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@Composable
+private fun ClipTargetSelectorCard(
+    videos: List<VideoEntity>,
+    activeVideo: VideoEntity?,
+    videoClips: List<ClipEntity>,
+    selectedClip: ClipEntity?,
+    captionsCount: Int,
+    onSelectVideo: (String) -> Unit,
+    onSelectClip: (String) -> Unit,
+    onGoToImport: () -> Unit,
+    onGoToAnalysis: () -> Unit
+) {
     var videoMenuExpanded by remember { mutableStateOf(false) }
     var clipMenuExpanded by remember { mutableStateOf(false) }
 
-    val decision = uiState.smartDecision
-    val hasAnyKey = decision.primary != null
-    val aiState = uiState.aiLabState
-    val aiResult = aiState.result
-
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
+    Card(
+        shape = RoundedCornerShape(16.dp),
+        border = BorderStroke(1.dp, VnixBorder),
+        colors = CardDefaults.cardColors(containerColor = VnixCard),
+        modifier = Modifier.fillMaxWidth()
     ) {
-        // Card 1: Active AI Routing Status & Link to Config Tab
-        item {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Text(
+                text = "Clipe em Edição",
+                style = MaterialTheme.typography.titleMedium
+            )
+
+            if (videos.isEmpty()) {
+                Text(
+                    text = "Nenhum vídeo importado ainda. Importe um vídeo e crie clipes para usar as IAs.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(onClick = onGoToImport, modifier = Modifier.weight(1f)) {
+                        Text("Importar Vídeo")
+                    }
+                    OutlinedButton(onClick = onGoToAnalysis, modifier = Modifier.weight(1f)) {
+                        Text("Ir para Análise")
+                    }
+                }
+            } else {
+                ExposedDropdownMenuBox(
+                    expanded = videoMenuExpanded,
+                    onExpandedChange = { videoMenuExpanded = it }
+                ) {
+                    OutlinedTextField(
+                        value = activeVideo?.let { "${it.name} (${formatDurationSec(it.durationSec)})" }
+                            ?: "Selecione um vídeo",
+                        onValueChange = {},
+                        readOnly = true,
+                        label = { Text("Vídeo") },
+                        trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = videoMenuExpanded) },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .menuAnchor(MenuAnchorType.PrimaryNotEditable)
+                    )
+                    ExposedDropdownMenu(
+                        expanded = videoMenuExpanded,
+                        onDismissRequest = { videoMenuExpanded = false }
+                    ) {
+                        videos.forEach { v ->
+                            DropdownMenuItem(
+                                text = { Text("${v.name} (${formatDurationSec(v.durationSec)})") },
+                                onClick = {
+                                    onSelectVideo(v.id)
+                                    videoMenuExpanded = false
+                                }
+                            )
+                        }
+                    }
+                }
+
+                if (videoClips.isEmpty()) {
+                    Text(
+                        text = "Este vídeo ainda não possui clipes. Gere clipes na Análise ou crie um corte no Editor.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedButton(
+                        onClick = onGoToAnalysis,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Gerar Clipes na Aba Análise")
+                    }
+                } else {
+                    ExposedDropdownMenuBox(
+                        expanded = clipMenuExpanded,
+                        onExpandedChange = { clipMenuExpanded = it }
+                    ) {
+                        OutlinedTextField(
+                            value = selectedClip?.let {
+                                "${it.title} (${formatDurationSec(it.startSec)} - ${formatDurationSec(it.endSec)})"
+                            } ?: "Selecione um clipe",
+                            onValueChange = {},
+                            readOnly = true,
+                            label = { Text("Clipe Selecionado") },
+                            trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = clipMenuExpanded) },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .menuAnchor(MenuAnchorType.PrimaryNotEditable)
+                        )
+                        ExposedDropdownMenu(
+                            expanded = clipMenuExpanded,
+                            onDismissRequest = { clipMenuExpanded = false }
+                        ) {
+                            videoClips.forEach { c ->
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            "${c.title} (${formatDurationSec(c.startSec)} - ${formatDurationSec(c.endSec)})",
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    },
+                                    onClick = {
+                                        onSelectClip(c.id)
+                                        clipMenuExpanded = false
+                                    }
+                                )
+                            }
+                        }
+                    }
+
+                    if (selectedClip != null) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            MetricChip(
+                                label = "Duração ${"%.1f".format(selectedClip.durationSec)}s",
+                                accentColor = VnixCyan
+                            )
+                            MetricChip(
+                                label = if (captionsCount > 0) {
+                                    "$captionsCount trechos de legenda"
+                                } else {
+                                    "Sem legendas ainda"
+                                },
+                                accentColor = if (captionsCount > 0) VnixEmerald else VnixAmber
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun GroqLegendasSection(
+    uiState: VnixUiState,
+    selectedClip: ClipEntity?,
+    clipCaptions: List<CaptionSegment>,
+    defaultMaxWords: Int,
+    onTranscribeWithGroq: (clipId: String, maxWordsPerChunk: Int, languageTag: String) -> Unit,
+    onUpdateClipCaptions: (clipId: String, segments: List<CaptionSegment>) -> Unit,
+    onOpenClipInEditor: (clipId: String) -> Unit,
+    onCopyTranscript: (String) -> Unit,
+    onOpenSettings: () -> Unit
+) {
+    val groqKeyPresent = uiState.settings.groqApiKey.isNotBlank()
+    val groqTelemetry = uiState.telemetryMap[AiProvider.GROQ]
+    val groqStatus = groqTelemetry?.status ?: if (groqKeyPresent) {
+        AiConnectionStatus.UNTESTED
+    } else {
+        AiConnectionStatus.UNCONFIGURED
+    }
+    val statusColor = when (groqStatus) {
+        AiConnectionStatus.CONNECTED -> VnixEmerald
+        AiConnectionStatus.UNTESTED -> VnixCyan
+        AiConnectionStatus.UNCONFIGURED -> VnixAmber
+        AiConnectionStatus.RATE_LIMITED, AiConnectionStatus.ERROR -> VnixCoral
+    }
+
+    val groqState = uiState.groqWhisperState
+    val activeWhisperModel = groqState.activeModel?.takeIf { groqState.clipId == selectedClip?.id }
+        ?: groqTelemetry?.activeModel
+        ?: "whisper-large-v3-turbo"
+
+    var selectedLang by rememberSaveable { mutableStateOf("pt-BR") }
+    var maxWordsPerBlock by rememberSaveable(selectedClip?.id) {
+        mutableIntStateOf(defaultMaxWords.coerceIn(2, 5))
+    }
+
+    var editableSegments by remember(selectedClip?.id, selectedClip?.captionsJson) {
+        mutableStateOf(clipCaptions)
+    }
+    val hasLocalEdits = editableSegments != clipCaptions
+
+    Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        // Card 1: Groq Whisper Connection, Model & Transcription Trigger
+        Card(
+            shape = RoundedCornerShape(16.dp),
+            border = BorderStroke(1.dp, VnixCyan.copy(alpha = 0.35f)),
+            colors = CardDefaults.cardColors(containerColor = VnixCard),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.GraphicEq,
+                            contentDescription = null,
+                            tint = VnixCyan,
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Column {
+                            Text(
+                                text = "GROQ — Sistema Oficial de Legendas",
+                                style = MaterialTheme.typography.titleMedium
+                            )
+                            Text(
+                                text = "Transcrição fiel palavra por palavra via Whisper",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    MetricChip(
+                        label = groqStatus.label,
+                        accentColor = statusColor
+                    )
+                }
+
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    MetricChip(
+                        label = "Modelo: $activeWhisperModel",
+                        accentColor = VnixCyan
+                    )
+                    MetricChip(
+                        label = "Alternativa: whisper-large-v3",
+                        accentColor = VnixPrimary
+                    )
+                    MetricChip(
+                        label = "Timestamps reais por palavra",
+                        accentColor = VnixEmerald
+                    )
+                }
+
+                Text(
+                    text = "A Groq atua exclusivamente na transcrição do áudio falado (preservando gírias, pausas e expressões originais sem resumir nem inventar texto).",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                if (!groqKeyPresent) {
+                    Surface(
+                        color = VnixCardSoft,
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, VnixAmber.copy(alpha = 0.45f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = "Cole sua chave gratuita da Groq na aba Config para ativar a transcrição Whisper.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = VnixAmber
+                            )
+                            OutlinedButton(
+                                onClick = onOpenSettings,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("groq_open_settings_button")
+                            ) {
+                                Icon(Icons.Filled.Settings, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text("Configurar Chave Groq na Aba Config")
+                            }
+                        }
+                    }
+                }
+
+                HorizontalDivider(color = VnixBorder)
+
+                Text(
+                    text = "Idioma da Fala",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    WHISPER_LANGUAGE_OPTIONS.forEach { (tag, label) ->
+                        FilterChip(
+                            selected = selectedLang == tag,
+                            onClick = { selectedLang = tag },
+                            label = { Text(label) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = VnixCyan.copy(alpha = 0.18f),
+                                selectedLabelColor = VnixCyan
+                            ),
+                            modifier = Modifier.testTag("groq_lang_${tag.lowercase()}")
+                        )
+                    }
+                }
+
+                Text(
+                    text = "Palavras por Bloco de Legenda",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    listOf(2, 3, 4, 5).forEach { count ->
+                        FilterChip(
+                            selected = maxWordsPerBlock == count,
+                            onClick = { maxWordsPerBlock = count },
+                            label = { Text("$count palavras") },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = VnixCyan.copy(alpha = 0.18f),
+                                selectedLabelColor = VnixCyan
+                            ),
+                            modifier = Modifier.testTag("groq_words_$count")
+                        )
+                    }
+                }
+
+                Button(
+                    onClick = {
+                        val clip = selectedClip ?: return@Button
+                        if (!groqKeyPresent) {
+                            onOpenSettings()
+                        } else {
+                            onTranscribeWithGroq(clip.id, maxWordsPerBlock, selectedLang)
+                        }
+                    },
+                    enabled = selectedClip != null && !groqState.isTranscribing,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("groq_transcribe_button")
+                ) {
+                    Icon(Icons.Filled.RecordVoiceOver, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        when {
+                            groqState.isTranscribing -> "Transcrevendo áudio..."
+                            !groqKeyPresent -> "Configurar Chave Groq Primeiro"
+                            clipCaptions.isNotEmpty() -> "Retranscrever com Groq Whisper"
+                            else -> "Transcrever com Groq Whisper"
+                        }
+                    )
+                }
+
+                if (groqState.isTranscribing) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        LinearProgressIndicator(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(6.dp)
+                                .clip(CircleShape),
+                            color = VnixCyan,
+                            trackColor = VnixBg
+                        )
+                        if (groqState.progressMessage.isNotBlank()) {
+                            Text(
+                                text = groqState.progressMessage,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = VnixCyan
+                            )
+                        }
+                    }
+                }
+
+                if (groqState.clipId == selectedClip?.id && !groqState.errorMessage.isNullOrBlank()) {
+                    Surface(
+                        color = VnixCoralContainer,
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, VnixCoral.copy(alpha = 0.5f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = groqState.errorMessage,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.padding(12.dp)
+                        )
+                    }
+                }
+
+                if (groqState.clipId == selectedClip?.id && !groqState.statusMessage.isNullOrBlank() && groqState.errorMessage.isNullOrBlank()) {
+                    Surface(
+                        color = VnixEmerald.copy(alpha = 0.12f),
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, VnixEmerald.copy(alpha = 0.45f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = groqState.statusMessage,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = VnixEmerald,
+                            modifier = Modifier.padding(12.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        // Card 2: Transcript & Captions Preview / Quick Edit
+        if (selectedClip != null) {
             Card(
                 shape = RoundedCornerShape(16.dp),
                 border = BorderStroke(1.dp, VnixBorder),
@@ -136,551 +714,649 @@ fun AiLabScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        Text(
+                            text = "Legendas Geradas do Clipe",
+                            style = MaterialTheme.typography.titleMedium,
                             modifier = Modifier.weight(1f)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.Bolt,
-                                contentDescription = null,
-                                tint = VnixCyan,
-                                modifier = Modifier.size(20.dp)
-                            )
-                            Text(
-                                text = "Modo IA Editorial",
-                                style = MaterialTheme.typography.titleLarge
-                            )
-                        }
-                        MetricChip(
-                            label = if (uiState.settings.smartAiMode) "Modo Inteligente" else "Manual",
-                            accentColor = if (hasAnyKey) VnixCyan else VnixAmber
                         )
-                    }
-
-                    Text(
-                        text = "Você corta o clipe e coloca as legendas no Editor. Aqui a IA lê tudo e gera o melhor título, melhores # e a nota de viralização.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        AiProvider.entries.forEach { provider ->
-                            val status = uiState.telemetryMap[provider]?.status ?: if (uiState.settings.keyFor(provider).isBlank()) {
-                                AiConnectionStatus.UNCONFIGURED
-                            } else {
-                                AiConnectionStatus.UNTESTED
-                            }
-                            val color = when (status) {
-                                AiConnectionStatus.CONNECTED -> VnixEmerald
-                                AiConnectionStatus.UNTESTED -> VnixCyan
-                                AiConnectionStatus.UNCONFIGURED -> VnixAmber
-                                AiConnectionStatus.RATE_LIMITED, AiConnectionStatus.ERROR -> VnixCoral
-                            }
+                        if (editableSegments.isNotEmpty()) {
+                            val wordTimingCount = editableSegments.sumOf { it.wordTimings.size }
                             MetricChip(
-                                label = "${provider.label}: ${status.label}",
-                                accentColor = color
+                                label = if (wordTimingCount > 0) "$wordTimingCount palavras sincronizadas" else "${editableSegments.size} blocos",
+                                accentColor = VnixEmerald
                             )
                         }
                     }
 
-                    Surface(
-                        color = VnixCardSoft,
-                        shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(1.dp, VnixBorder),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(8.dp)
-                                    .clip(CircleShape)
-                                    .background(if (hasAnyKey) VnixEmerald else VnixAmber)
-                            )
-                            Text(
-                                text = decision.reason,
-                                style = MaterialTheme.typography.labelMedium,
-                                color = if (hasAnyKey) VnixCyan else VnixAmber
-                            )
-                        }
-                    }
-
-                    OutlinedButton(
-                        onClick = onOpenSettings,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("ai_open_settings_button")
-                    ) {
-                        Icon(Icons.Filled.Settings, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(8.dp))
+                    if (editableSegments.isEmpty()) {
                         Text(
-                            if (hasAnyKey) "Gerenciar Chaves, Limites & Modo Inteligente"
-                            else "Configurar Chaves Gemini / Groq na Aba Config"
-                        )
-                    }
-                }
-            }
-        }
-
-        // Card 2: Select Clip to Evaluate
-        item {
-            Card(
-                shape = RoundedCornerShape(16.dp),
-                border = BorderStroke(1.dp, VnixBorder),
-                colors = CardDefaults.cardColors(containerColor = VnixCard),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(
-                    modifier = Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    Text(
-                        text = "Escolher Clipe para Avaliar",
-                        style = MaterialTheme.typography.titleLarge
-                    )
-
-                    if (uiState.videos.isEmpty()) {
-                        Text(
-                            text = "Nenhum vídeo importado ainda. Importe um vídeo e crie clipes na Análise ou Editor.",
+                            text = "Nenhuma legenda neste clipe ainda. Clique em \"Transcrever com Groq Whisper\" acima ou ajuste manualmente no Editor.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Button(onClick = onGoToImport, modifier = Modifier.weight(1f)) {
-                                Text("Importar Vídeo")
-                            }
-                            OutlinedButton(onClick = onGoToAnalysis, modifier = Modifier.weight(1f)) {
-                                Text("Ir para Análise")
-                            }
-                        }
                     } else {
-                        ExposedDropdownMenuBox(
-                            expanded = videoMenuExpanded,
-                            onExpandedChange = { videoMenuExpanded = it }
-                        ) {
-                            OutlinedTextField(
-                                value = activeVideo?.let { "${it.name} (${formatDurationSec(it.durationSec)})" }
-                                    ?: "Selecione um vídeo",
-                                onValueChange = {},
-                                readOnly = true,
-                                label = { Text("Vídeo") },
-                                trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = videoMenuExpanded) },
+                        editableSegments.forEachIndexed { idx, seg ->
+                            Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .menuAnchor(MenuAnchorType.PrimaryNotEditable)
-                            )
-                            ExposedDropdownMenu(
-                                expanded = videoMenuExpanded,
-                                onDismissRequest = { videoMenuExpanded = false }
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(VnixCardSoft)
+                                    .border(1.dp, VnixBorder, RoundedCornerShape(10.dp))
+                                    .padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
-                                uiState.videos.forEach { v ->
-                                    DropdownMenuItem(
-                                        text = { Text("${v.name} (${formatDurationSec(v.durationSec)})") },
-                                        onClick = {
-                                            onSelectVideo(v.id)
-                                            videoMenuExpanded = false
-                                        }
-                                    )
-                                }
-                            }
-                        }
-
-                        if (videoClips.isEmpty()) {
-                            Text(
-                                text = "Este vídeo ainda não tem clipes. Rode a Análise normal ou crie um corte no Editor primeiro.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            OutlinedButton(
-                                onClick = onGoToAnalysis,
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Text("Gerar Clipes na Aba Análise")
-                            }
-                        } else {
-                            ExposedDropdownMenuBox(
-                                expanded = clipMenuExpanded,
-                                onExpandedChange = { clipMenuExpanded = it }
-                            ) {
-                                OutlinedTextField(
-                                    value = selectedClip?.let {
-                                        "${it.title} (${formatDurationSec(it.startSec)} - ${formatDurationSec(it.endSec)})"
-                                    } ?: "Selecione um clipe",
-                                    onValueChange = {},
-                                    readOnly = true,
-                                    label = { Text("Clipe Selecionado") },
-                                    trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = clipMenuExpanded) },
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .menuAnchor(MenuAnchorType.PrimaryNotEditable)
-                                )
-                                ExposedDropdownMenu(
-                                    expanded = clipMenuExpanded,
-                                    onDismissRequest = { clipMenuExpanded = false }
-                                ) {
-                                    videoClips.forEach { c ->
-                                        DropdownMenuItem(
-                                            text = {
-                                                Text(
-                                                    "${c.title} (${formatDurationSec(c.startSec)} - ${formatDurationSec(c.endSec)})",
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis
-                                                )
-                                            },
-                                            onClick = {
-                                                onSelectClip(c.id)
-                                                clipMenuExpanded = false
-                                            }
-                                        )
-                                    }
-                                }
-                            }
-
-                            if (selectedClip != null) {
-                                FlowRow(
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    MetricChip(
-                                        label = "${"%.1f".format(selectedClip.durationSec)}s",
-                                        accentColor = VnixCyan
-                                    )
-                                    MetricChip(
-                                        label = if (clipCaptions.isNotEmpty()) {
-                                            "${clipCaptions.size} legendas no clipe"
-                                        } else {
-                                            "Sem legendas ainda"
-                                        },
-                                        accentColor = if (clipCaptions.isNotEmpty()) VnixEmerald else VnixAmber
-                                    )
-                                }
-
-                                if (clipCaptions.isEmpty()) {
-                                    OutlinedButton(
-                                        onClick = { onOpenClipInEditor(selectedClip.id) },
-                                        modifier = Modifier.fillMaxWidth()
-                                    ) {
-                                        Icon(Icons.Filled.ContentCut, contentDescription = null, modifier = Modifier.size(16.dp))
-                                        Spacer(Modifier.width(6.dp))
-                                        Text("Colocar Legendas no Editor Antes (Opcional)")
-                                    }
-                                }
-                            }
-
-                            Button(
-                                onClick = {
-                                    val clip = selectedClip ?: return@Button
-                                    if (!hasAnyKey) {
-                                        onOpenSettings()
-                                    } else {
-                                        onAnalyzeClipWithAi(clip.id)
-                                    }
-                                },
-                                enabled = selectedClip != null && !aiState.isLoading,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .testTag("ai_analyze_clip_button")
-                            ) {
-                                Icon(Icons.Filled.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(8.dp))
-                                Text(
-                                    when {
-                                        aiState.isLoading -> "Analisando clipe..."
-                                        !hasAnyKey -> "Configurar Chave API Primeiro"
-                                        else -> "Gerar Melhor Título, # e Nota Viral"
-                                    }
-                                )
-                            }
-
-                            if (aiState.isLoading) {
-                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    LinearProgressIndicator(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .height(6.dp)
-                                            .clip(CircleShape),
-                                        color = VnixCyan,
-                                        trackColor = VnixBg
-                                    )
-                                    if (aiState.statusMessage.isNotBlank()) {
-                                        Text(
-                                            text = aiState.statusMessage,
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = VnixCyan
-                                        )
-                                    }
-                                }
-                            }
-
-                            if (!aiState.errorMessage.isNullOrBlank()) {
-                                Surface(
-                                    color = VnixCoralContainer,
-                                    shape = RoundedCornerShape(10.dp),
-                                    border = BorderStroke(1.dp, VnixCoral.copy(alpha = 0.5f)),
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    Text(
-                                        text = aiState.errorMessage,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onErrorContainer,
-                                        modifier = Modifier.padding(12.dp)
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Card 3: Virality Score
-        if (aiResult != null) {
-            item {
-                val scoreColor = when {
-                    aiResult.viralScore >= 75 -> VnixEmerald
-                    aiResult.viralScore >= 55 -> VnixAmber
-                    else -> VnixCoral
-                }
-                Card(
-                    shape = RoundedCornerShape(16.dp),
-                    border = BorderStroke(1.dp, scoreColor.copy(alpha = 0.45f)),
-                    colors = CardDefaults.cardColors(containerColor = VnixCard),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(
-                        modifier = Modifier.padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = "Nota de Viralização",
-                                style = MaterialTheme.typography.titleLarge,
-                                modifier = Modifier.weight(1f)
-                            )
-                            Surface(
-                                color = scoreColor.copy(alpha = 0.16f),
-                                shape = CircleShape,
-                                border = BorderStroke(1.dp, scoreColor.copy(alpha = 0.45f))
-                            ) {
-                                Text(
-                                    text = "Nota ${aiResult.viralScore}/100",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = scoreColor,
-                                    fontWeight = FontWeight.Bold,
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                                )
-                            }
-                        }
-
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            MetricChip(aiResult.providerLabel, accentColor = VnixCyan)
-                            MetricChip(aiResult.clipTitle, accentColor = VnixPrimary)
-                            if (aiResult.usedCaptionsCount > 0) {
-                                MetricChip("${aiResult.usedCaptionsCount} falas lidas", accentColor = VnixEmerald)
-                            }
-                            aiResult.tokensUsed?.let { tok ->
-                                MetricChip("$tok tokens reais", accentColor = VnixCyan)
-                            }
-                            if (aiResult.latencyMs > 0L) {
-                                MetricChip("${aiResult.latencyMs} ms", accentColor = VnixPrimary)
-                            }
-                        }
-
-                        Text(
-                            text = aiResult.verdictSummary,
-                            style = MaterialTheme.typography.bodyMedium
-                        )
-
-                        if (aiResult.improvementTips.isNotEmpty()) {
-                            Text(
-                                text = "Dicas para viralizar mais:",
-                                style = MaterialTheme.typography.titleSmall,
-                                color = VnixCyan
-                            )
-                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                aiResult.improvementTips.forEachIndexed { idx, tip ->
-                                    Text(
-                                        text = "${idx + 1}. $tip",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Card 4: Best Title + Alternatives
-            item {
-                Card(
-                    shape = RoundedCornerShape(16.dp),
-                    border = BorderStroke(1.dp, VnixCyan.copy(alpha = 0.4f)),
-                    colors = CardDefaults.cardColors(containerColor = VnixCard),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(
-                        modifier = Modifier.padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Text(
-                            text = "Melhor Título Escolhido pela IA",
-                            style = MaterialTheme.typography.titleMedium
-                        )
-
-                        Surface(
-                            color = VnixCyan.copy(alpha = 0.12f),
-                            shape = RoundedCornerShape(12.dp),
-                            border = BorderStroke(1.dp, VnixCyan.copy(alpha = 0.45f)),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(12.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Column(
-                                    modifier = Modifier.weight(1f),
-                                    verticalArrangement = Arrangement.spacedBy(2.dp)
-                                ) {
-                                    Text(
-                                        text = "RECOMENDADO #1",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = VnixCyan,
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                    Text(
-                                        text = aiResult.bestTitle,
-                                        style = MaterialTheme.typography.titleSmall,
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                }
-                                Spacer(Modifier.width(8.dp))
-                                Button(
-                                    onClick = { onApplyTitleToClip(aiResult.clipId, aiResult.bestTitle) },
-                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                                    modifier = Modifier.testTag("ai_apply_best_title_button")
-                                ) {
-                                    Text("Usar")
-                                }
-                            }
-                        }
-
-                        val others = aiResult.suggestedTitles.filter { it != aiResult.bestTitle }
-                        if (others.isNotEmpty()) {
-                            Text(
-                                text = "Outras opções:",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            others.forEachIndexed { idx, title ->
                                 Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(10.dp))
-                                        .background(VnixCardSoft)
-                                        .border(1.dp, VnixBorder, RoundedCornerShape(10.dp))
-                                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                                    modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Text(
-                                        text = title,
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        fontWeight = FontWeight.Medium,
-                                        modifier = Modifier.weight(1f)
+                                        text = "#${idx + 1} • ${"%.2f".format(seg.startSec)}s → ${"%.2f".format(seg.endSec)}s",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = VnixCyan,
+                                        fontWeight = FontWeight.SemiBold
                                     )
-                                    Spacer(Modifier.width(8.dp))
-                                    OutlinedButton(
-                                        onClick = { onApplyTitleToClip(aiResult.clipId, title) },
-                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                                        modifier = Modifier.testTag("ai_apply_title_$idx")
-                                    ) {
-                                        Text("Usar")
+                                    if (seg.wordTimings.isNotEmpty()) {
+                                        Text(
+                                            text = "${seg.wordTimings.size} tempos/palavra",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = VnixEmerald
+                                        )
                                     }
                                 }
+                                OutlinedTextField(
+                                    value = seg.text,
+                                    onValueChange = { newText ->
+                                        editableSegments = editableSegments.mapIndexed { i, existing ->
+                                            if (i == idx) existing.copy(text = newText) else existing
+                                        }
+                                    },
+                                    singleLine = false,
+                                    maxLines = 2,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
+                        }
+
+                        if (hasLocalEdits) {
+                            Button(
+                                onClick = { onUpdateClipCaptions(selectedClip.id, editableSegments) },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("groq_save_captions_button")
+                            ) {
+                                Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text("Salvar Edições nas Legendas")
+                            }
+                        }
+
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(
+                                onClick = {
+                                    val fullText = editableSegments.joinToString(" ") { it.text.trim() }
+                                    onCopyTranscript(fullText)
+                                },
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Copiar Texto")
+                            }
+                            Button(
+                                onClick = { onOpenClipInEditor(selectedClip.id) },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("groq_open_editor_button")
+                            ) {
+                                Icon(Icons.Filled.ContentCut, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Sincronizar no Editor")
                             }
                         }
                     }
                 }
             }
+        }
+    }
+}
 
-            // Card 5: Best Hashtags (#) + Post Caption
-            item {
-                Card(
-                    shape = RoundedCornerShape(16.dp),
-                    border = BorderStroke(1.dp, VnixBorder),
-                    colors = CardDefaults.cardColors(containerColor = VnixCard),
-                    modifier = Modifier.fillMaxWidth()
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun GeminiAssistantHeaderAndContextSection(
+    uiState: VnixUiState,
+    selectedClip: ClipEntity?,
+    clipCaptions: List<CaptionSegment>,
+    onSwitchToGroqTab: () -> Unit,
+    onUpdateGeminiContext: (GeminiClipContext) -> Unit,
+    onSendGeminiMessage: (clipId: String?, prompt: String) -> Unit,
+    onOpenSettings: () -> Unit
+) {
+    val geminiKeyPresent = uiState.settings.geminiApiKey.isNotBlank()
+    val geminiTelemetry = uiState.telemetryMap[AiProvider.GEMINI]
+    val geminiStatus = geminiTelemetry?.status ?: if (geminiKeyPresent) {
+        AiConnectionStatus.UNTESTED
+    } else {
+        AiConnectionStatus.UNCONFIGURED
+    }
+    val statusColor = when (geminiStatus) {
+        AiConnectionStatus.CONNECTED -> VnixEmerald
+        AiConnectionStatus.UNTESTED -> VnixCyan
+        AiConnectionStatus.UNCONFIGURED -> VnixAmber
+        AiConnectionStatus.RATE_LIMITED, AiConnectionStatus.ERROR -> VnixCoral
+    }
+
+    val context = uiState.geminiChatState.context
+    val isSending = uiState.geminiChatState.isSending
+
+    Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        // Card 1: Gemini Role & Transcript Grounding Status
+        Card(
+            shape = RoundedCornerShape(16.dp),
+            border = BorderStroke(1.dp, VnixCyan.copy(alpha = 0.35f)),
+            colors = CardDefaults.cardColors(containerColor = VnixCard),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column(
-                        modifier = Modifier.padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.weight(1f)
                     ) {
-                        Text(
-                            text = "Melhores Hashtags (#) & Descrição",
-                            style = MaterialTheme.typography.titleMedium
+                        Icon(
+                            imageVector = Icons.Filled.AutoAwesome,
+                            contentDescription = null,
+                            tint = VnixCyan,
+                            modifier = Modifier.size(22.dp)
                         )
-                        if (aiResult.suggestedPostCaption.isNotBlank()) {
+                        Column {
                             Text(
-                                text = aiResult.suggestedPostCaption,
+                                text = "GEMINI — Assistente de Conteúdo",
+                                style = MaterialTheme.typography.titleMedium
+                            )
+                            Text(
+                                text = "Títulos, hashtags, ganchos e análise de conversa",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
-                        if (aiResult.hashtags.isNotEmpty()) {
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                aiResult.hashtags.forEach { tag ->
-                                    MetricChip(tag, accentColor = VnixCyan)
-                                }
+                    }
+                    MetricChip(label = geminiStatus.label, accentColor = statusColor)
+                }
+
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    MetricChip(
+                        label = "Modelo: ${geminiTelemetry?.activeModel ?: "Gemini Flash"}",
+                        accentColor = VnixCyan
+                    )
+                    MetricChip(
+                        label = if (clipCaptions.isNotEmpty()) {
+                            "${clipCaptions.size} falas reais carregadas"
+                        } else {
+                            "Sem transcrição ainda"
+                        },
+                        accentColor = if (clipCaptions.isNotEmpty()) VnixEmerald else VnixAmber
+                    )
+                }
+
+                Text(
+                    text = "O Gemini usa apenas a transcrição do Groq, as legendas editadas, a duração do clipe e o contexto que você informar — sem inventar acontecimentos visuais.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                if (clipCaptions.isEmpty() && selectedClip != null) {
+                    OutlinedButton(
+                        onClick = onSwitchToGroqTab,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Filled.RecordVoiceOver, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("Transcrever Falas na Aba GROQ LEGENDAS")
+                    }
+                }
+
+                if (!geminiKeyPresent) {
+                    OutlinedButton(
+                        onClick = onOpenSettings,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("gemini_open_settings_button")
+                    ) {
+                        Icon(Icons.Filled.Settings, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("Configurar Chave Google Gemini na Aba Config")
+                    }
+                }
+            }
+        }
+
+        // Card 2: Clip Context Inputs for Grounded Conversation
+        Card(
+            shape = RoundedCornerShape(16.dp),
+            border = BorderStroke(1.dp, VnixBorder),
+            colors = CardDefaults.cardColors(containerColor = VnixCard),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = "Contexto do Clipe para o Gemini",
+                    style = MaterialTheme.typography.titleMedium
+                )
+                OutlinedTextField(
+                    value = context.streamerName,
+                    onValueChange = { onUpdateGeminiContext(context.copy(streamerName = it)) },
+                    label = { Text("Nome do streamer / criador (opcional)") },
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("gemini_streamer_input")
+                )
+
+                Text(
+                    text = "Tipo de conteúdo",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    CONTENT_TYPE_OPTIONS.forEach { option ->
+                        val selected = context.contentType == option
+                        FilterChip(
+                            selected = selected,
+                            onClick = {
+                                onUpdateGeminiContext(
+                                    context.copy(contentType = if (selected) "" else option)
+                                )
+                            },
+                            label = { Text(option) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = VnixCyan.copy(alpha = 0.18f),
+                                selectedLabelColor = VnixCyan
+                            )
+                        )
+                    }
+                }
+
+                OutlinedTextField(
+                    value = context.extraContext,
+                    onValueChange = { onUpdateGeminiContext(context.copy(extraContext = it)) },
+                    label = { Text("Contexto extra / o que aconteceu (opcional)") },
+                    placeholder = { Text("Ex: Clipe de humor reagindo a um erro engraçado ao vivo") },
+                    maxLines = 3,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("gemini_extra_context_input")
+                )
+            }
+        }
+
+        // Card 3: Smart Titles, Descriptions, Hashtags & Impact Hooks Quick Generator
+        Card(
+            shape = RoundedCornerShape(16.dp),
+            border = BorderStroke(1.dp, VnixBorder),
+            colors = CardDefaults.cardColors(containerColor = VnixCard),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = "Títulos, Hashtags & Frases de Impacto",
+                    style = MaterialTheme.typography.titleMedium
+                )
+                Text(
+                    text = "Toque em uma ferramenta para solicitar ao Gemini com base no conteúdo real do clipe e refinar na conversa abaixo:",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    val trigger: (String) -> Unit = { promptText ->
+                        if (!geminiKeyPresent) {
+                            onOpenSettings()
+                        } else {
+                            onSendGeminiMessage(selectedClip?.id, promptText)
+                        }
+                    }
+
+                    OutlinedButton(
+                        onClick = {
+                            trigger("Crie 4 opções numeradas de título chamativo para YouTube Shorts usando apenas o assunto real deste clipe, em português brasileiro.")
+                        },
+                        enabled = !isSending,
+                        modifier = Modifier.testTag("gemini_quick_shorts")
+                    ) {
+                        Text("Título YouTube Shorts")
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            trigger("Crie 4 opções numeradas de título curto e envolvente para TikTok ligadas diretamente ao conteúdo real deste clipe.")
+                        },
+                        enabled = !isSending,
+                        modifier = Modifier.testTag("gemini_quick_tiktok")
+                    ) {
+                        Text("Título TikTok")
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            trigger("Escreva uma descrição curta e natural para postar este clipe sem inventar fatos fora da transcrição e do contexto.")
+                        },
+                        enabled = !isSending,
+                        modifier = Modifier.testTag("gemini_quick_desc")
+                    ) {
+                        Text("Descrição")
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            trigger("Sugira de 6 a 10 hashtags (#) específicas e relacionadas ao assunto real e ao estilo deste clipe.")
+                        },
+                        enabled = !isSending,
+                        modifier = Modifier.testTag("gemini_quick_hashtags")
+                    ) {
+                        Text("Hashtags (#)")
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            trigger("Crie 4 frases de impacto curtas (ganchos de abertura) baseadas no que realmente foi falado neste clipe.")
+                        },
+                        enabled = !isSending,
+                        modifier = Modifier.testTag("gemini_quick_hooks")
+                    ) {
+                        Text("Frases de Impacto")
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            trigger("Analise o contexto dessa conversa, resuma o ponto principal e aponte como deixar a apresentação do clipe mais forte.")
+                        },
+                        enabled = !isSending,
+                        modifier = Modifier.testTag("gemini_quick_analyze")
+                    ) {
+                        Text("Analisar Contexto")
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun GeminiConversationSection(
+    uiState: VnixUiState,
+    selectedClip: ClipEntity?,
+    onSendGeminiMessage: (clipId: String?, prompt: String) -> Unit,
+    onClearGeminiChat: () -> Unit,
+    onApplyTitleToClip: (clipId: String, title: String) -> Unit,
+    onCopyText: (String) -> Unit,
+    onOpenSettings: () -> Unit
+) {
+    val chatState = uiState.geminiChatState
+    val geminiKeyPresent = uiState.settings.geminiApiKey.isNotBlank()
+    var promptInput by rememberSaveable(selectedClip?.id) { mutableStateOf("") }
+
+    Card(
+        shape = RoundedCornerShape(16.dp),
+        border = BorderStroke(1.dp, VnixCyan.copy(alpha = 0.4f)),
+        colors = CardDefaults.cardColors(containerColor = VnixCard),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "CONVERSAR COM GEMINI",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = VnixCyan,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.weight(1f)
+                )
+                if (chatState.messages.isNotEmpty()) {
+                    TextButton(
+                        onClick = onClearGeminiChat,
+                        modifier = Modifier.testTag("gemini_clear_chat_button")
+                    ) {
+                        Icon(Icons.Filled.DeleteSweep, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Limpar")
+                    }
+                }
+            }
+
+            if (chatState.messages.isEmpty()) {
+                Surface(
+                    color = VnixCardSoft,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, VnixBorder),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = "Converse diretamente com o Gemini sobre o seu clipe:",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = "• \"Crie um título mais engraçado para esse clipe.\"\n" +
+                                "• \"Deixe o título mais profissional para YouTube Shorts.\"\n" +
+                                "• \"Esse clipe é de humor, destaque a parte engraçada.\"\n" +
+                                "• \"Crie hashtags relacionadas ao conteúdo.\"",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            } else {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    chatState.messages.forEach { msg ->
+                        GeminiMessageBubble(
+                            message = msg,
+                            selectedClipId = selectedClip?.id,
+                            onCopy = onCopyText,
+                            onApplyTitle = onApplyTitleToClip
+                        )
+                    }
+                }
+            }
+
+            if (chatState.isSending) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    LinearProgressIndicator(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(6.dp)
+                            .clip(CircleShape),
+                        color = VnixCyan,
+                        trackColor = VnixBg
+                    )
+                    if (chatState.statusMessage.isNotBlank()) {
+                        Text(
+                            text = chatState.statusMessage,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = VnixCyan
+                        )
+                    }
+                }
+            }
+
+            if (!chatState.errorMessage.isNullOrBlank()) {
+                Surface(
+                    color = VnixCoralContainer,
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, VnixCoral.copy(alpha = 0.5f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = chatState.errorMessage,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onErrorContainer,
+                        modifier = Modifier.padding(12.dp)
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.Bottom
+            ) {
+                OutlinedTextField(
+                    value = promptInput,
+                    onValueChange = { promptInput = it },
+                    label = { Text("Instrução para o Gemini") },
+                    placeholder = { Text("Ex: Crie um título mais engraçado...") },
+                    maxLines = 4,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("gemini_chat_input")
+                )
+                Button(
+                    onClick = {
+                        if (!geminiKeyPresent) {
+                            onOpenSettings()
+                        } else {
+                            val toSend = promptInput.trim()
+                            if (toSend.isNotEmpty()) {
+                                promptInput = ""
+                                onSendGeminiMessage(selectedClip?.id, toSend)
                             }
                         }
-                        Button(
-                            onClick = {
-                                val combined = buildString {
-                                    if (aiResult.suggestedPostCaption.isNotBlank()) {
-                                        append(aiResult.suggestedPostCaption)
-                                        append("\n\n")
-                                    }
-                                    append(aiResult.hashtags.joinToString(" "))
-                                }.trim()
-                                clipboard.setText(AnnotatedString(combined))
-                                onCopyHashtagsFeedback("Descrição e # copiadas!")
-                            },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("ai_copy_hashtags_button")
+                    },
+                    enabled = !chatState.isSending && (!geminiKeyPresent || promptInput.isNotBlank()),
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 16.dp),
+                    modifier = Modifier.testTag("gemini_send_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.Send,
+                        contentDescription = "Enviar mensagem para o Gemini",
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun GeminiMessageBubble(
+    message: GeminiChatMessage,
+    selectedClipId: String?,
+    onCopy: (String) -> Unit,
+    onApplyTitle: (clipId: String, title: String) -> Unit
+) {
+    val isUser = message.role == "user"
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = if (isUser) Arrangement.End else Arrangement.Start
+    ) {
+        Surface(
+            color = if (isUser) VnixCyan.copy(alpha = 0.16f) else VnixCardSoft,
+            shape = RoundedCornerShape(14.dp),
+            border = BorderStroke(
+                1.dp,
+                if (isUser) VnixCyan.copy(alpha = 0.45f) else VnixBorder
+            ),
+            modifier = Modifier.widthIn(max = 520.dp)
+        ) {
+            Column(
+                modifier = Modifier.padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = if (isUser) "Você" else "Gemini",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (isUser) VnixCyan else VnixEmerald,
+                        fontWeight = FontWeight.Bold
+                    )
+                    if (!isUser) {
+                        TextButton(
+                            onClick = { onCopy(message.text) },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
                         ) {
-                            Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(8.dp))
-                            Text("Copiar Descrição + Hashtags (#)")
+                            Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(14.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Copiar", style = MaterialTheme.typography.labelSmall)
                         }
-                        OutlinedButton(
-                            onClick = { onOpenClipInEditor(aiResult.clipId) },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("ai_open_editor_button")
-                        ) {
-                            Icon(Icons.Filled.ContentCut, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(8.dp))
-                            Text("Abrir Clipe no Editor")
+                    }
+                }
+
+                Text(
+                    text = message.text,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+
+                if (!isUser && (message.modelUsed != null || message.tokensUsed != null || message.latencyMs > 0L)) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        message.modelUsed?.let { MetricChip(it, accentColor = VnixCyan) }
+                        message.tokensUsed?.let { MetricChip("$it tokens", accentColor = VnixPrimary) }
+                        if (message.latencyMs > 0L) {
+                            MetricChip("${message.latencyMs} ms", accentColor = VnixEmerald)
+                        }
+                    }
+                }
+
+                if (!isUser && selectedClipId != null && message.suggestedTitles.isNotEmpty()) {
+                    HorizontalDivider(color = VnixBorder)
+                    Text(
+                        text = "Aplicar título sugerido ao clipe:",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = VnixCyan
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        message.suggestedTitles.forEachIndexed { idx, title ->
+                            OutlinedButton(
+                                onClick = { onApplyTitle(selectedClipId, title) },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                modifier = Modifier.testTag("gemini_apply_title_$idx")
+                            ) {
+                                Text(
+                                    text = title,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                            }
                         }
                     }
                 }

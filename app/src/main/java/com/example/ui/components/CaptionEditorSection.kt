@@ -103,7 +103,6 @@ fun CaptionEditorSection(
     onTranscribeAudio: (languageTag: String, onProgress: (String) -> Unit) -> Unit,
     onAutoSyncScript: (String) -> Unit,
     onDictatedText: (String) -> Unit,
-    onGenerateAiOrSample: () -> Unit,
     onRealignToAudio: () -> Unit = {},
     onSeekToRelSec: (Float) -> Unit
 ) {
@@ -270,10 +269,10 @@ fun CaptionEditorSection(
                     style = safeStyle,
                     isPlaying = false
                 ) ?: run {
-                    val sampleWords = (if (safeStyle.uppercase) "EXEMPLO DE LEGENDA" else "Exemplo de legenda").split(" ")
+                    val sampleWords = (if (safeStyle.uppercase) "PRÉVIA DA FONTE" else "Prévia da fonte").split(" ")
                     ActiveCaptionState(
                         segmentIndex = 0,
-                        segment = CaptionSegment("preview", 0f, 2f, "Exemplo de legenda"),
+                        segment = CaptionSegment("preview", 0f, 2f, "Prévia da fonte"),
                         words = sampleWords,
                         activeWordIndex = if (safeStyle.karaokeHighlight) 1 else -1
                     )
@@ -308,7 +307,8 @@ fun CaptionEditorSection(
                                     preset.style.copy(
                                         enabled = true,
                                         positionY = safeStyle.positionY,
-                                        maxWordsPerChunk = safeStyle.maxWordsPerChunk
+                                        maxWordsPerChunk = safeStyle.maxWordsPerChunk,
+                                        syncOffsetMs = safeStyle.syncOffsetMs
                                     )
                                 )
                             )
@@ -612,6 +612,93 @@ fun CaptionEditorSection(
                 }
             }
 
+            // Sincronização de Legendas (-1000 ms .. +1000 ms, sem alterar timestamps originais)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(VnixCard)
+                    .border(1.dp, VnixBorder, RoundedCornerShape(12.dp))
+                    .padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Sincronização de Legendas",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = VnixCyan
+                    )
+                    val offsetLabel = when {
+                        safeStyle.syncOffsetMs == 0 -> "0 ms (Original)"
+                        safeStyle.syncOffsetMs < 0 -> "${safeStyle.syncOffsetMs} ms (Mais cedo)"
+                        else -> "+${safeStyle.syncOffsetMs} ms (Mais tarde)"
+                    }
+                    Text(
+                        text = offsetLabel,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (safeStyle.syncOffsetMs == 0) VnixEmerald else VnixAmber,
+                        modifier = Modifier.testTag("caption_sync_offset_label")
+                    )
+                }
+                Text(
+                    text = "Ajusta prévia e exportação MP4 em tempo real (-1000 ms a +1000 ms) sem alterar os tempos originais do Whisper.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Slider(
+                    value = safeStyle.syncOffsetMs.toFloat(),
+                    onValueChange = { raw ->
+                        val snapped = (raw / 25f).roundToInt() * 25
+                        onStyleChange(CaptionStyleHelper.clampStyle(safeStyle.copy(syncOffsetMs = snapped)))
+                    },
+                    valueRange = -1000f..1000f,
+                    modifier = Modifier.testTag("caption_sync_offset_slider")
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            onStyleChange(CaptionStyleHelper.clampStyle(safeStyle.copy(syncOffsetMs = safeStyle.syncOffsetMs - 50)))
+                        },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .testTag("caption_sync_earlier_button")
+                    ) { Text("-50 ms") }
+
+                    OutlinedButton(
+                        onClick = {
+                            onStyleChange(CaptionStyleHelper.clampStyle(safeStyle.copy(syncOffsetMs = 0)))
+                        },
+                        enabled = safeStyle.syncOffsetMs != 0,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                        modifier = Modifier
+                            .weight(1.3f)
+                            .height(48.dp)
+                            .testTag("caption_sync_reset_button")
+                    ) { Text("Original (0 ms)") }
+
+                    OutlinedButton(
+                        onClick = {
+                            onStyleChange(CaptionStyleHelper.clampStyle(safeStyle.copy(syncOffsetMs = safeStyle.syncOffsetMs + 50)))
+                        },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .testTag("caption_sync_later_button")
+                    ) { Text("+50 ms") }
+                }
+            }
+
             if (captions.isNotEmpty()) {
                 val safeClipEnd = clipDurationSec.coerceAtLeast(0.5f)
                 Row(
@@ -619,7 +706,7 @@ fun CaptionEditorSection(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("Sincronia geral:", style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                    Text("Mover tempos:", style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
                     OutlinedButton(
                         onClick = {
                             onCaptionsChange(CaptionStyleHelper.nudgeSegments(captions, -0.20f, safeClipEnd))

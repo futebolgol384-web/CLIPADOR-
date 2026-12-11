@@ -195,7 +195,8 @@ object CaptionTools {
 
     /**
      * Groups exact word-level timestamps (e.g. from Whisper `verbose_json`) into crisp viral chunks
-     * respecting punctuation, natural speech pauses (>= 0.28s), and per-word karaoke timing.
+     * respecting punctuation and natural speech pauses (>= 0.28s) while preserving exact Whisper
+     * word timestamps without introducing any constant shift or synthetic timings.
      */
     fun groupTimedWordsToSegments(
         timedWords: List<CaptionWordTiming>,
@@ -203,9 +204,9 @@ object CaptionTools {
         maxWordsPerChunk: Int = 4
     ): List<CaptionSegment> {
         val safeDur = clipDurationSec.coerceAtLeast(0.5f)
-        val cleanWords = timedWords
+        val sortedRaw = timedWords
             .mapNotNull { wt ->
-                val clean = wt.word.trim()
+                val clean = wt.word.replace(Regex("\\s+"), " ").trim()
                 if (clean.isEmpty()) null
                 else {
                     val s = wt.startSec.coerceIn(0f, safeDur)
@@ -213,7 +214,19 @@ object CaptionTools {
                     CaptionWordTiming(clean, s, e)
                 }
             }
-            .sortedBy { it.startSec }
+            .sortedWith(compareBy<CaptionWordTiming> { it.startSec }.thenBy { it.endSec })
+
+        // Collapse exact duplicate word emissions at practically identical timestamps
+        val cleanWords = mutableListOf<CaptionWordTiming>()
+        for (wt in sortedRaw) {
+            val prev = cleanWords.lastOrNull()
+            val isDuplicateAtSameInstant = prev != null &&
+                wt.word.equals(prev.word, ignoreCase = true) &&
+                abs(wt.startSec - prev.startSec) < 0.08f
+            if (!isDuplicateAtSameInstant) {
+                cleanWords.add(wt)
+            }
+        }
         if (cleanWords.isEmpty()) return emptyList()
 
         val limit = maxWordsPerChunk.coerceIn(1, 8)
@@ -241,12 +254,9 @@ object CaptionTools {
         var prevEnd = 0f
         for (gIdx in groups.indices) {
             val g = groups[gIdx]
-            val nextGroupStart = groups.getOrNull(gIdx + 1)?.firstOrNull()?.startSec ?: safeDur
-            // 40ms visual perception lead-in locks caption onset right onto lip/voice start
-            val segStart = (g.first().startSec - 0.04f).coerceIn(prevEnd, (safeDur - 0.12f).coerceAtLeast(prevEnd))
-            val rawEnd = g.last().endSec
-            val paddedEnd = minOf(nextGroupStart, rawEnd + 0.14f)
-            val segEnd = max(paddedEnd, (segStart + 0.22f).coerceAtMost(safeDur)).coerceAtMost(safeDur)
+            val segStart = g.first().startSec.coerceIn(prevEnd, safeDur)
+            val rawEnd = g.last().endSec.coerceIn(segStart, safeDur)
+            val segEnd = max(rawEnd, (segStart + 0.06f).coerceAtMost(safeDur)).coerceAtMost(safeDur)
             val normWords = g.map { wt ->
                 val ws = wt.startSec.coerceIn(segStart, segEnd)
                 val we = wt.endSec.coerceIn(ws, segEnd)
@@ -656,12 +666,14 @@ object CaptionTools {
             codec.configure(audioFormat, null, null, 0)
             codec.start()
 
-            val startUs = (clipStartSec.coerceAtLeast(0f) * 1_000_000f).toLong()
-            val endUs = (clipEndSec * 1_000_000f).toLong()
+            val startMs = kotlin.math.round(clipStartSec.coerceAtLeast(0f) * 1000.0).toLong()
+            val endMs = kotlin.math.round(clipEndSec * 1000.0).toLong()
+            val startUs = startMs * 1000L
+            val endUs = endMs * 1000L
             extractor.seekTo(startUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
 
             val bufferInfo = MediaCodec.BufferInfo()
-            var invSampleRate = 1f / sampleRate
+            var invSampleRate = 1.0 / sampleRate
             var stepRatio = 16000.0 / sampleRate.toDouble()
             // 1-pole vocal bandpass (~280 Hz - 3400 Hz) at full decoded sample rate
             var hpAlpha = kotlin.math.exp(-2.0 * Math.PI * 280.0 / sampleRate).toFloat()
@@ -700,7 +712,7 @@ object CaptionTools {
                         outBuf.position(bufferInfo.offset)
                         outBuf.limit(bufferInfo.offset + bufferInfo.size)
                         val ch = channelCount.coerceAtLeast(1)
-                        val ptsRelSec = (bufferInfo.presentationTimeUs - startUs) / 1_000_000f
+                        val ptsRelSec = (bufferInfo.presentationTimeUs - startUs) / 1_000_000.0
                         val isFloatPcm = pcmEncoding == AudioFormat.ENCODING_PCM_FLOAT
                         val shortBuf = if (!isFloatPcm) outBuf.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer() else null
                         val floatBuf = if (isFloatPcm) outBuf.order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer() else null
@@ -723,8 +735,9 @@ object CaptionTools {
                             prevRawMono = mono
                             lpState += lpAlpha * (hp - lpState)
 
-                            val tRel = ptsRelSec + f * invSampleRate
-                            if (tRel in 0f..clipDur) {
+                            val tRelD = ptsRelSec + f * invSampleRate
+                            if (tRelD >= 0.0 && tRelD <= clipDur.toDouble()) {
+                                val tRel = tRelD.toFloat()
                                 if (f % 4 == 0) {
                                     val bin = (tRel / binDurationSec).toInt().coerceIn(0, numBins - 1)
                                     binSumSq[bin] += (lpState * lpState).toDouble()
@@ -733,8 +746,8 @@ object CaptionTools {
                                 if (pcmOut != null && pcmOut.size() < maxPcmBytes) {
                                     // Lock 16kHz PCM byte offsets tightly to true tRel across gaps/initial silence
                                     if (f == 0 || writtenPcmSamples == 0) {
-                                        val expectedSample = (tRel * 16000.0).roundToInt().coerceAtLeast(0)
-                                        if (expectedSample - writtenPcmSamples > 320) {
+                                        val expectedSample = (tRelD * 16000.0).roundToInt().coerceAtLeast(0)
+                                        if (expectedSample - writtenPcmSamples > 40) {
                                             val maxSamplesRemaining = (maxPcmBytes - pcmOut.size()) / 2
                                             val gap = (expectedSample - writtenPcmSamples).coerceIn(0, maxSamplesRemaining)
                                             repeat(gap) {
@@ -745,8 +758,8 @@ object CaptionTools {
                                             resamplePhase = 0.0
                                         }
                                     }
-                                    val expectedCur = (tRel * 16000.0).roundToInt()
-                                    if (expectedCur + 320 >= writtenPcmSamples) {
+                                    val expectedCur = (tRelD * 16000.0).roundToInt()
+                                    if (expectedCur + 40 >= writtenPcmSamples) {
                                         resamplePhase += stepRatio
                                         while (resamplePhase >= 1.0 && pcmOut.size() < maxPcmBytes) {
                                             resamplePhase -= 1.0
@@ -771,7 +784,7 @@ object CaptionTools {
                     val newFmt = codec.outputFormat
                     if (newFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
                         sampleRate = newFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE).coerceAtLeast(8000)
-                        invSampleRate = 1f / sampleRate
+                        invSampleRate = 1.0 / sampleRate
                         stepRatio = 16000.0 / sampleRate.toDouble()
                         hpAlpha = kotlin.math.exp(-2.0 * Math.PI * 280.0 / sampleRate).toFloat()
                         lpAlpha = (1.0 - kotlin.math.exp(-2.0 * Math.PI * 3400.0 / sampleRate)).toFloat()

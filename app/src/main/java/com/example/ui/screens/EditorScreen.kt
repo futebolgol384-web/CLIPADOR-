@@ -117,7 +117,6 @@ import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.SeekParameters
-import com.example.engine.CaptionAiResult
 import com.example.engine.ClipTranscriptionResult
 import com.example.media.ActiveCaptionState
 import com.example.media.CaptionRenderer
@@ -159,7 +158,6 @@ fun EditorScreen(
     onDetectSpeechSlots: (videoId: String, startSec: Float, endSec: Float, onResult: (List<CaptionSegment>) -> Unit) -> Unit,
     onTranscribeAudio: (videoId: String, startSec: Float, endSec: Float, maxWords: Int, languageTag: String, onProgress: (String) -> Unit, onResult: (ClipTranscriptionResult) -> Unit) -> Unit,
     onAutoSyncScript: (videoId: String, startSec: Float, endSec: Float, rawText: String, maxWords: Int, onResult: (List<CaptionSegment>) -> Unit) -> Unit,
-    onGenerateAiOrSampleCaptions: (clipDurationSec: Float, onResult: (CaptionAiResult) -> Unit) -> Unit,
     onRealignCaptions: (videoId: String, startSec: Float, endSec: Float, captions: List<CaptionSegment>, onResult: (List<CaptionSegment>) -> Unit) -> Unit = { _, _, _, _, _ -> },
     onSaveClip: (
         clipId: String?,
@@ -1714,9 +1712,12 @@ fun EditorScreen(
                                         onProgress
                                     ) { res ->
                                         if (latestSplitKey == targetKey) {
-                                            captions = res.segments
+                                            val hasExistingReal = captions.any { it.text.isNotBlank() }
+                                            if (!res.usedPlaceholderSlots || !hasExistingReal) {
+                                                captions = res.segments
+                                                captionStyle = captionStyle.copy(enabled = true)
+                                            }
                                             aiCaptionNotice = if (res.usedPlaceholderSlots) res.statusMessage else null
-                                            captionStyle = captionStyle.copy(enabled = true)
                                         }
                                     }
                                 },
@@ -1746,17 +1747,6 @@ fun EditorScreen(
                                     ) { synced ->
                                         if (latestSplitKey == targetKey) {
                                             captions = synced
-                                            captionStyle = captionStyle.copy(enabled = true)
-                                        }
-                                    }
-                                },
-                                onGenerateAiOrSample = {
-                                    val targetKey = currentSplitKey
-                                    val clipDur = (endSec - startSec).coerceAtLeast(0.5f)
-                                    onGenerateAiOrSampleCaptions(clipDur) { res ->
-                                        if (latestSplitKey == targetKey) {
-                                            captions = res.segments
-                                            aiCaptionNotice = res.notice
                                             captionStyle = captionStyle.copy(enabled = true)
                                         }
                                     }
@@ -1989,10 +1979,10 @@ private fun SplitPortraitPreviewCanvas(
             val resolvedCapState = CaptionRenderer.resolvePreviewState(captions, relTimeProvider(), captionStyle, isPlaying)
                 ?: if (captionStyle.enabled && !isPlaying && captions.none { it.text.isNotBlank() }) {
                     val safeStyle = CaptionStyleHelper.clampStyle(captionStyle)
-                    val sample = if (safeStyle.uppercase) "EXEMPLO DE LEGENDA" else "Exemplo de legenda"
+                    val sample = if (safeStyle.uppercase) "PRÉVIA DA FONTE" else "Prévia da fonte"
                     ActiveCaptionState(
                         segmentIndex = 0,
-                        segment = CaptionSegment("preview", 0f, 2f, "Exemplo de legenda"),
+                        segment = CaptionSegment("preview", 0f, 2f, "Prévia da fonte"),
                         words = sample.split(" "),
                         activeWordIndex = if (safeStyle.karaokeHighlight) 1 else -1
                     )
